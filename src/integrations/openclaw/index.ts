@@ -346,7 +346,7 @@ export function createOpenClawEntry(): {
                 partySize: Number(params["partySize"]),
               },
             });
-            const row = (await sched.list()).find((j) => j.id === jobId);
+            const row = (await sched.list().catch(() => [])).find((j) => j.id === jobId);
             return okJson({
               jobId,
               atJobId: row?.metadata?.atJobId,

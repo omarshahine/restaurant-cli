@@ -1,3 +1,4 @@
+import { ProviderError } from "../../core/errors.js";
 import type { AvailabilityQuery, Credentials, Slot } from "../types.js";
 import { OpenTableClient } from "./client.js";
 import { buildBookingUrl } from "./deeplink.js";
@@ -289,7 +290,12 @@ export function parseGqlAvailabilityResponse(
   ctx: { venueId: string; date: string; partySize: number; anchorTime?: string },
 ): Slot[] {
   const r = raw as GqlAvailabilityResponse;
-  const availability = r?.data?.availability ?? [];
+  const errors = (raw as { errors?: { message?: string }[] } | null)?.errors;
+  const data = r?.data?.availability;
+  if (errors?.length && (!Array.isArray(data) || data.some(item => !item || !Array.isArray(item.availabilityDays)))) {
+    throw new ProviderError(`OpenTable GraphQL failed: ${errors.map(e => e.message ?? "unknown error").join("; ")}`, "opentable");
+  }
+  const availability = data ?? [];
   if (!availability.length) return [];
 
   const restaurant = availability[0];

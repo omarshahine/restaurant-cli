@@ -82,31 +82,28 @@ export const bookCommand = defineCommand({
     // reservation at the same (venue, date, time, party) coordinates is not a
     // duplicate — the user genuinely wants to re-book. This matters most for
     // the snipe fire-time path, which auto-passes --idempotent.
-    if (args.idempotent && provider.capabilities.list) {
-      try {
-        const existing = await provider.listReservations(creds);
-        const match = existing.find(
-          (r) =>
-            isLive(r) &&
-            r.venueId === args.venue &&
-            r.date === args.date &&
-            r.time === args.time &&
-            r.partySize === partySize,
-        );
-        if (match) {
-          const result: BookResult = {
-            ok: true,
-            reservationId: match.id,
-            confirmationMessage: `Already booked (idempotent match): ${match.id}`,
-            raw: { idempotent: true, existing: match },
-          };
-          emit(result, agentArgs, {
-            human: () => result.confirmationMessage ?? `Booked. reservationId=${result.reservationId}`,
-          });
-          return;
-        }
-      } catch {
-        // List failure shouldn't block book — proceed.
+    if (args.idempotent && !agentArgs.dryRun) {
+      if (!provider.capabilities.list) throw new CapabilityError(provider.id, "list (required by --idempotent)");
+      const existing = await provider.listReservations(creds);
+      const match = existing.find(
+        (r) =>
+          isLive(r) &&
+          r.venueId === args.venue &&
+          r.date === args.date &&
+          r.time === args.time &&
+          r.partySize === partySize,
+      );
+      if (match) {
+        const result: BookResult = {
+          ok: true,
+          reservationId: match.id,
+          confirmationMessage: `Already booked (idempotent match): ${match.id}`,
+          raw: { idempotent: true, existing: match },
+        };
+        emit(result, agentArgs, {
+          human: () => result.confirmationMessage ?? `Booked. reservationId=${result.reservationId}`,
+        });
+        return;
       }
     }
 
@@ -132,7 +129,7 @@ export const bookCommand = defineCommand({
         { noInput: agentArgs.noInput },
       );
       if (!ok) {
-        process.stdout.write("Aborted. No reservation was made.\n");
+        emit({ ok: false, aborted: true }, agentArgs, { human: () => "Aborted. No reservation was made." });
         return;
       }
     }

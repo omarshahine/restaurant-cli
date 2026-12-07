@@ -10,6 +10,14 @@ export function parseReleaseAt(input: string): Date {
       `--release-at must include a timezone offset (e.g. "2026-04-30T10:00-04:00"). Got: ${input}`,
     );
   }
+  const calendar = /^(\d{4})-(\d{2})-(\d{2})T/.exec(input);
+  if (!calendar) throw new Error(`Unparseable timestamp: ${input}`);
+  const [, year, month, day] = calendar;
+  const check = new Date(0);
+  check.setUTCFullYear(Number(year), Number(month) - 1, Number(day));
+  if (check.getUTCFullYear() !== Number(year) || check.getUTCMonth() !== Number(month) - 1 || check.getUTCDate() !== Number(day)) {
+    throw new Error(`Invalid calendar date: ${input}`);
+  }
   const d = new Date(input);
   if (Number.isNaN(d.getTime())) {
     throw new Error(`Unparseable timestamp: ${input}`);

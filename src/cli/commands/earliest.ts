@@ -15,7 +15,7 @@
 import { defineCommand } from "citty";
 import { buildRegistry } from "../../providers/bootstrap.js";
 import { loadConfig } from "../../core/config.js";
-import { UsageError } from "../../core/errors.js";
+import { CapabilityError, UsageError } from "../../core/errors.js";
 import { credentialsFor } from "../credentials.js";
 import { AGENT_ARGS, emit, parseAgentArgs } from "../output.js";
 import type { Slot } from "../../providers/types.js";
@@ -155,13 +155,17 @@ export const earliestCommand = defineCommand({
       return anySuccess ? { row: null } : { row: null, ...(lastError ? { lastError } : {}) };
     }
 
-    const workItems: { providerId: string; venueId: string }[] = [];
+    const workItems: { providerId: string; venueId: string; target: string }[] = [];
     for (const t of targets) {
+      const target = t.providerId ? `${t.providerId}:${t.venueId}` : t.venueId;
       if (t.providerId) {
-        workItems.push({ providerId: t.providerId, venueId: t.venueId });
+        const provider = registry.get(t.providerId);
+        if (!provider.capabilities.availability) throw new CapabilityError(t.providerId, "availability");
+        if (!t.venueId) throw new UsageError("Provide a venue id after the provider prefix");
+        workItems.push({ providerId: t.providerId, venueId: t.venueId, target });
       } else {
         for (const p of availabilityProviders) {
-          workItems.push({ providerId: p.id, venueId: t.venueId });
+          workItems.push({ providerId: p.id, venueId: t.venueId, target });
         }
       }
     }
@@ -181,7 +185,7 @@ export const earliestCommand = defineCommand({
     settled.forEach((s, i) => {
       const w = workItems[i]!;
       if (s.row) {
-        const key = s.row.venue;
+        const key = w.target;
         const cur = byVenue.get(key);
         if (!cur || s.row.date < cur.date || (s.row.date === cur.date && s.row.time < cur.time)) {
           byVenue.set(key, s.row);

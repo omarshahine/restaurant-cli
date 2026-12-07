@@ -123,6 +123,11 @@ async function ensureCsrf(timeoutMs: number, fetchImpl: typeof fetch): Promise<s
     }
     _session.csrf = m[1];
     return m[1];
+  } catch (error) {
+    if (error instanceof ProviderError) throw error;
+    const wrapped = new ProviderError(`OpenTable request failed: ${error instanceof Error ? error.message : String(error)}`, "opentable");
+    wrapped.cause = error;
+    throw wrapped;
   } finally {
     clearTimeout(timer);
   }
@@ -189,6 +194,11 @@ async function gqlRequest(
         "opentable",
       );
     }
+  } catch (error) {
+    if (error instanceof ProviderError) throw error;
+    const wrapped = new ProviderError(`OpenTable request failed: ${error instanceof Error ? error.message : String(error)}`, "opentable");
+    wrapped.cause = error;
+    throw wrapped;
   } finally {
     clearTimeout(timer);
   }
@@ -316,6 +326,11 @@ export async function lookupRestaurantId(
       );
     }
     return result;
+  } catch (error) {
+    if (error instanceof ProviderError) throw error;
+    const wrapped = new ProviderError(`OpenTable request failed: ${error instanceof Error ? error.message : String(error)}`, "opentable");
+    wrapped.cause = error;
+    throw wrapped;
   } finally {
     clearTimeout(timer);
   }

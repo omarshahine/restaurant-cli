@@ -39,6 +39,8 @@ export const snipeCommand = defineCommand({
     const agentArgs = parseAgentArgs(
       args as unknown as Record<string, unknown>,
     );
+    const partySize = Number(args.party);
+    if (!Number.isSafeInteger(partySize) || partySize < 1) throw new UsageError("--party must be a positive integer");
     const config = loadConfig();
     const registry = buildRegistry();
     const providerId = args.provider || config.defaults.provider;
@@ -63,13 +65,13 @@ export const snipeCommand = defineCommand({
           venueId: args.venue,
           date: args.date,
           time: args.time,
-          partySize: Number(args.party),
+          partySize,
           runAt: runAt.toISOString(),
         },
       };
       emit(envelope, agentArgs, {
         human: () =>
-          `DRY RUN — would queue ${providerId} snipe for venue ${args.venue} on ${args.date} at ${args.time} (party of ${args.party}), firing at ${runAt.toISOString()}`,
+          `DRY RUN — would queue ${providerId} snipe for venue ${args.venue} on ${args.date} at ${args.time} (party of ${partySize}), firing at ${runAt.toISOString()}`,
       });
       return;
     }
@@ -85,7 +87,7 @@ export const snipeCommand = defineCommand({
     if (!agentArgs.yes) {
       const ok = await confirmTTY(
         `Queue ${providerId} snipe for venue ${args.venue} on ${args.date} at ${args.time} ` +
-          `(party of ${args.party}), firing at ${runAt.toISOString()}?`,
+          `(party of ${partySize}), firing at ${runAt.toISOString()}?`,
         { noInput: agentArgs.noInput },
       );
       if (!ok) {
@@ -108,7 +110,7 @@ export const snipeCommand = defineCommand({
       "--time",
       shellQuote(args.time),
       "--party",
-      shellQuote(args.party),
+      shellQuote(String(partySize)),
       "--provider",
       shellQuote(providerId),
       "--yes",
@@ -132,11 +134,11 @@ export const snipeCommand = defineCommand({
         venueId: args.venue,
         date: args.date,
         time: args.time,
-        partySize: Number(args.party),
+        partySize,
       },
     });
 
-    const atJobId = (await sched.list()).find((j) => j.id === jobId)?.metadata
+    const atJobId = (await sched.list().catch(() => [])).find((j) => j.id === jobId)?.metadata
       ?.atJobId;
     const result = {
       ok: true,

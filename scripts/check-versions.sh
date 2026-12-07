@@ -11,8 +11,16 @@ if ! command -v jq >/dev/null 2>&1; then
   exit 2
 fi
 
-read -r v_pkg    < <(jq -r '.version' package.json)
-read -r v_plugin < <(jq -r '.version' .claude-plugin/plugin.json)
+read_version() {
+  local value
+  if ! value=$(jq -ser 'select(length == 1) | .[0].version | select(type == "string" and length > 0 and test("^[^[:space:]]+$"))' "$1"); then
+    echo "error: $1 must contain one nonempty version string" >&2
+    return 1
+  fi
+  printf '%s' "$value"
+}
+v_pkg=$(read_version package.json)
+v_plugin=$(read_version .claude-plugin/plugin.json)
 
 printf "%-40s %s\n" "File" "Version"
 printf "%-40s %s\n" "----" "-------"

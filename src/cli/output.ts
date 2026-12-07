@@ -209,25 +209,22 @@ function parseSelect(s: string | undefined): string[] {
 }
 
 /** Find the dotted-path on each row (used by CSV header inference). */
-function flattenPaths(value: unknown, prefix = "", acc: string[] = []): string[] {
+function flattenPaths(value: unknown, prefix: string[] = [], acc: { label: string; keys: string[] }[] = []): { label: string; keys: string[] }[] {
   if (value && typeof value === "object" && !Array.isArray(value)) {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      const next = prefix ? `${prefix}.${k}` : k;
-      if (v && typeof v === "object" && !Array.isArray(v)) {
-        flattenPaths(v, next, acc);
-      } else {
-        acc.push(next);
-      }
+      const keys = [...prefix, k];
+      if (v && typeof v === "object" && !Array.isArray(v)) flattenPaths(v, keys, acc);
+      else acc.push({ label: keys.join("."), keys });
     }
   }
   return acc;
 }
 
-function getPath(obj: unknown, path: string): unknown {
+function getPath(obj: unknown, keys: string[]): unknown {
   let cur: unknown = obj;
-  for (const p of path.split(".")) {
+  for (const key of keys) {
     if (cur == null || typeof cur !== "object") return undefined;
-    cur = (cur as Record<string, unknown>)[p];
+    cur = (cur as Record<string, unknown>)[key];
   }
   return cur;
 }
@@ -249,11 +246,11 @@ export function toCsv(data: unknown): string {
   if (rows.length === 0) return "";
   const first = rows[0];
   const isObj = first && typeof first === "object" && !Array.isArray(first);
-  const headers = isObj ? flattenPaths(first) : ["value"];
-  const lines = [headers.join(",")];
+  const headers = isObj ? flattenPaths(first) : [{ label: "value", keys: [] }];
+  const lines = [headers.map(h => csvEscape(h.label)).join(",")];
   for (const r of rows) {
     if (isObj) {
-      lines.push(headers.map((h) => csvEscape(getPath(r, h))).join(","));
+      lines.push(headers.map((h) => csvEscape(getPath(r, h.keys))).join(","));
     } else {
       lines.push(csvEscape(r));
     }

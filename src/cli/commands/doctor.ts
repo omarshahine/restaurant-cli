@@ -5,7 +5,7 @@ import { resolveSecret, secretsFilePath } from "../../core/secrets.js";
 import { createAtScheduler } from "../../scheduler/at.js";
 import type { Credentials } from "../../providers/types.js";
 import { AGENT_ARGS, emit, parseAgentArgs } from "../output.js";
-import { UsageError } from "../../core/errors.js";
+import { ConfigError, UsageError } from "../../core/errors.js";
 import { VERSION } from "../../core/version.js";
 
 interface ProviderHealth {
@@ -20,7 +20,7 @@ interface DoctorReport {
   cli: { name: "restaurant-cli"; version: string };
   node: string;
   paths: { config: string; secrets: string };
-  defaults: { provider: string };
+  defaults: { provider: string; error?: string };
   providers: ProviderHealth[];
   scheduler: { backend: "at"; ok: boolean; detail?: string };
   /** Overall health bucket: ok / stale / error. */
@@ -48,10 +48,32 @@ export const doctorCommand = defineCommand({
     }
 
     const registry = buildRegistry();
-    const config = loadConfig();
+    let config;
+    try {
+      config = loadConfig();
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      const report = {
+        cli: { name: "restaurant-cli", version: VERSION },
+        node: process.version,
+        paths: { config: configPath(), secrets: secretsFilePath() },
+        config: { ok: false, error: error.message },
+        health: "error",
+      };
+      emit(report, agentArgs, { human: () => [
+        `restaurant-cli ${VERSION}`,
+        `config: ${report.paths.config}`,
+        `config: FAIL: ${error.message}`,
+        "overall health: error",
+      ] });
+      if (failOn !== "never") process.exitCode = 5;
+      return;
+    }
 
     const providers: ProviderHealth[] = [];
-    let anyError = false;
+    const defaultError = registry.tryGet(config.defaults.provider) ? undefined :
+      `Unknown default provider: ${config.defaults.provider}. Set defaults.provider to a registered provider.`;
+    let anyError = !!defaultError;
     let anyStale = false;
 
     for (const p of registry.list()) {
@@ -111,7 +133,7 @@ export const doctorCommand = defineCommand({
       cli: { name: "restaurant-cli", version: VERSION },
       node: process.version,
       paths: { config: configPath(), secrets: secretsFilePath() },
-      defaults: { provider: config.defaults.provider },
+      defaults: { provider: config.defaults.provider, ...(defaultError ? { error: defaultError } : {}) },
       providers,
       scheduler: { backend: "at", ok: health.ok, ...(health.detail ? { detail: health.detail } : {}) },
       health: overall,
@@ -124,7 +146,7 @@ export const doctorCommand = defineCommand({
           `node ${process.version}`,
           `config:  ${report.paths.config}`,
           `secrets: ${report.paths.secrets}`,
-          `default provider: ${report.defaults.provider}`,
+          `default provider: ${report.defaults.provider}${defaultError ? ` (ERROR: ${defaultError})` : ""}`,
           "",
           `providers registered: ${providers.map((p) => p.id).join(", ") || "(none)"}`,
         ];

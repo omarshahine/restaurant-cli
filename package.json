@@ -37,7 +37,9 @@
     "openclaw.plugin.json",
     "LICENSE",
     "NOTICE",
-    "README.md"
+    "README.md",
+    "scripts/*.mjs",
+    "bin/"
   ],
   "keywords": [
     "cli",
@@ -95,7 +97,7 @@
     }
   },
   "scripts": {
-    "build": "tsup",
+    "build": "tsup && node scripts/build-integrity.mjs --write",
     "dev": "tsx bin/restaurant.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
@@ -104,7 +106,7 @@
     "format": "prettier --write .",
     "prepublishOnly": "npm run build && npm run typecheck && npm run test",
     "prepack": "npm run build",
-    "prepare": "test -d dist || npm run build"
+    "prepare": "node scripts/prepare.mjs"
   },
   "dependencies": {
     "@inquirer/password": "^5.0.11",
@@ -137,6 +139,13 @@
     },
     "playwright": {
       "optional": true
+    }
+  },
+  "devEngines": {
+    "runtime": {
+      "name": "node",
+      "version": ">=22.18.0",
+      "onFail": "error"
     }
   }
 }
