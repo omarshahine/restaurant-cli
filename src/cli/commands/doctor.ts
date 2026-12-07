@@ -5,7 +5,7 @@ import { resolveSecret, secretsFilePath } from "../../core/secrets.js";
 import { createAtScheduler } from "../../scheduler/at.js";
 import type { Credentials } from "../../providers/types.js";
 import { AGENT_ARGS, emit, parseAgentArgs } from "../output.js";
-import { UsageError } from "../../core/errors.js";
+import { ConfigError, UsageError } from "../../core/errors.js";
 import { VERSION } from "../../core/version.js";
 
 interface ProviderHealth {
@@ -48,7 +48,27 @@ export const doctorCommand = defineCommand({
     }
 
     const registry = buildRegistry();
-    const config = loadConfig();
+    let config;
+    try {
+      config = loadConfig();
+    } catch (error) {
+      if (!(error instanceof ConfigError)) throw error;
+      const report = {
+        cli: { name: "restaurant-cli", version: VERSION },
+        node: process.version,
+        paths: { config: configPath(), secrets: secretsFilePath() },
+        config: { ok: false, error: error.message },
+        health: "error",
+      };
+      emit(report, agentArgs, { human: () => [
+        `restaurant-cli ${VERSION}`,
+        `config: ${report.paths.config}`,
+        `config: FAIL: ${error.message}`,
+        "overall health: error",
+      ] });
+      if (failOn !== "never") process.exitCode = 5;
+      return;
+    }
 
     const providers: ProviderHealth[] = [];
     const defaultError = registry.tryGet(config.defaults.provider) ? undefined :
