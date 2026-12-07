@@ -20,7 +20,7 @@ interface DoctorReport {
   cli: { name: "restaurant-cli"; version: string };
   node: string;
   paths: { config: string; secrets: string };
-  defaults: { provider: string };
+  defaults: { provider: string; error?: string };
   providers: ProviderHealth[];
   scheduler: { backend: "at"; ok: boolean; detail?: string };
   /** Overall health bucket: ok / stale / error. */
@@ -51,7 +51,9 @@ export const doctorCommand = defineCommand({
     const config = loadConfig();
 
     const providers: ProviderHealth[] = [];
-    let anyError = false;
+    const defaultError = registry.tryGet(config.defaults.provider) ? undefined :
+      `Unknown default provider: ${config.defaults.provider}. Set defaults.provider to a registered provider.`;
+    let anyError = !!defaultError;
     let anyStale = false;
 
     for (const p of registry.list()) {
@@ -111,7 +113,7 @@ export const doctorCommand = defineCommand({
       cli: { name: "restaurant-cli", version: VERSION },
       node: process.version,
       paths: { config: configPath(), secrets: secretsFilePath() },
-      defaults: { provider: config.defaults.provider },
+      defaults: { provider: config.defaults.provider, ...(defaultError ? { error: defaultError } : {}) },
       providers,
       scheduler: { backend: "at", ok: health.ok, ...(health.detail ? { detail: health.detail } : {}) },
       health: overall,
@@ -124,7 +126,7 @@ export const doctorCommand = defineCommand({
           `node ${process.version}`,
           `config:  ${report.paths.config}`,
           `secrets: ${report.paths.secrets}`,
-          `default provider: ${report.defaults.provider}`,
+          `default provider: ${report.defaults.provider}${defaultError ? ` (ERROR: ${defaultError})` : ""}`,
           "",
           `providers registered: ${providers.map((p) => p.id).join(", ") || "(none)"}`,
         ];

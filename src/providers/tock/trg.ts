@@ -119,23 +119,36 @@ async function runTrg(args: string[], timeoutMs = DEFAULT_TIMEOUT_MS): Promise<u
     const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
     let stderr = "";
+    let timedOut = false;
+    let forceTimer: ReturnType<typeof setTimeout> | undefined;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    const cleanup = () => {
+      clearTimeout(timer);
+      clearTimeout(forceTimer);
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
     const timer = setTimeout(() => {
+      timedOut = true;
       child.kill("SIGTERM");
+      forceTimer = setTimeout(() => child.kill("SIGKILL"), 1_000);
       reject(new ProviderError(`trg ${args.join(" ")}: timeout`, "tock"));
     }, timeoutMs);
 
-    child.stdout.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString();
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
     });
-    child.stderr.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString();
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
     });
     child.on("error", (e) => {
-      clearTimeout(timer);
+      cleanup();
       reject(new ProviderError(`trg spawn error: ${e.message}`, "tock"));
     });
     child.on("close", (code) => {
-      clearTimeout(timer);
+      cleanup();
+      if (timedOut) return;
       if (code === 3) {
         reject(
           new NotFoundError(
@@ -167,6 +180,21 @@ async function runTrg(args: string[], timeoutMs = DEFAULT_TIMEOUT_MS): Promise<u
   });
 }
 
+function record(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function availability(value: unknown): boolean {
+  return record(value) && typeof value.available === "boolean" &&
+    (value.network === "tock" || value.network === "opentable") && typeof value.venue === "string" &&
+    ((!value.available && value.bookable_times === undefined) || (Array.isArray(value.bookable_times) && value.bookable_times.every(t => typeof t === "string"))) &&
+    ["url", "reason", "slot_at"].every(key => value[key] === undefined || typeof value[key] === "string");
+}
+
+function validate(value: unknown, valid: boolean): void {
+  if (!valid) throw new ProviderError("Tock subprocess returned an incompatible response", "tock");
+}
+
 /**
  * `restaurants list --network tock --query <q>`. Returns the result envelope.
  * Used for venue search.
@@ -183,6 +211,10 @@ export async function trgRestaurantsList(query: string, limit = 20): Promise<Trg
     String(limit),
     "--agent",
   ]);
+  validate(raw, record(raw) && Array.isArray(raw.results) && raw.results.every(r =>
+    record(r) && ["id", "name", "slug"].every(key => typeof r[key] === "string") &&
+    (r.network === "tock" || r.network === "opentable") &&
+    ["metro", "neighborhood", "cuisine", "url"].every(key => r[key] === undefined || typeof r[key] === "string")));
   return raw as TrgSearchEnvelope;
 }
 
@@ -205,6 +237,7 @@ export async function trgAvailabilityCheck(
     String(party),
     "--agent",
   ]);
+  validate(raw, availability(raw));
   return raw as TrgAvailabilityResult;
 }
 
@@ -237,5 +270,7 @@ export async function trgAvailabilityMultiDay(
     String(party),
     "--agent",
   ]);
+  validate(raw, record(raw) && Array.isArray(raw.results) && raw.results.every(row =>
+    record(row) && typeof row.date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(row.date) && availability(row.result)));
   return raw as TrgMultiDayEnvelope;
 }

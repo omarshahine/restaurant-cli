@@ -4,8 +4,7 @@ import { stdin as input, stdout as output } from "node:process";
 import password from "@inquirer/password";
 import { buildRegistry } from "../../providers/bootstrap.js";
 import {
-  loadConfig,
-  saveConfig,
+  updateConfig,
   upsertProvider,
   configPath,
 } from "../../core/config.js";
@@ -165,7 +164,6 @@ async function persist(
   creds: Credentials,
   prompts: SetupPrompt[] = [],
 ): Promise<void> {
-  const config = loadConfig();
   const patch: Record<string, unknown> = {};
 
   // Keys that must never land in plaintext config.yaml.
@@ -203,8 +201,7 @@ async function persist(
     envSecret = { envVar, value: creds["authToken"] };
   }
 
-  const updated = upsertProvider(config, providerId, patch);
-  saveConfig(updated);
+  await updateConfig(config => upsertProvider(config, providerId, patch));
   // eslint-disable-next-line no-console
   console.log(`\nSaved ${providerId} config to ${configPath()}`);
   if (envSecret) {

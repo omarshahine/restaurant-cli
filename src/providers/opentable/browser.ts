@@ -56,23 +56,6 @@ async function loadPlaywright(): Promise<PlaywrightModule> {
   }
 }
 
-/** Tweaks to make Playwright's Chromium less obviously automated. */
-const STEALTH_INIT_SCRIPT = `
-  // Hide the webdriver flag most bot-detection scripts check first.
-  Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
-  // Plugins length — default headless has 0; real Chrome has 3-5.
-  Object.defineProperty(navigator, 'plugins', {
-    get: () => [1, 2, 3, 4, 5].map(() => ({ name: 'pdf-plugin' })),
-  });
-  // Languages
-  Object.defineProperty(navigator, 'languages', { get: () => ['en-US', 'en'] });
-  // Chrome runtime stub
-  window.chrome = { runtime: {} };
-`;
-
-const REAL_CHROME_UA =
-  "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-
 /**
  * Launch a browser with the stealth + profile combo live-verified to defeat
  * Akamai on opentable.com. The profile dir is reused across calls so trust

@@ -23,6 +23,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
+      - uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413
+        with:
+          version: 10
+
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7
         with:
@@ -38,15 +42,10 @@ jobs:
         run: clawhub login --token "${{ secrets.CLAWHUB_TOKEN }}" --no-browser
 
       - name: Install + build (so dist/ exists before clawhub's prod install)
-        # ClawHub's publish runs its own `npm install --production` on the
-        # tarball, which fires our `prepare` hook. The hook calls
-        # `npm run build` (tsup) which isn't available without devDeps. We
-        # build dist/ here so the prepare hook short-circuits via
-        # `test -d dist`. (Repo uses pnpm-lock.yaml; `npm install` is fine
-        # for a one-shot CI build and avoids needing pnpm setup here.)
+        # Build from locked dependencies; production prepare verifies the packaged output.
         run: |
-          npm install
-          npm run build
+          pnpm install --frozen-lockfile
+          pnpm build
 
       - name: Extract version from tag
         id: version

@@ -1,7 +1,7 @@
 import { defineCommand } from "citty";
 import { buildRegistry } from "../../providers/bootstrap.js";
 import { loadConfig } from "../../core/config.js";
-import { CapabilityError } from "../../core/errors.js";
+import { CapabilityError, UsageError } from "../../core/errors.js";
 import { credentialsFor } from "../credentials.js";
 import { AGENT_ARGS, emit, parseAgentArgs } from "../output.js";
 import type { Venue } from "../../providers/types.js";
@@ -46,6 +46,7 @@ export const searchCommand = defineCommand({
     }
 
     const limit = Number(args.limit);
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new UsageError("--limit must be a positive integer");
     const cityFilter = args.city ? { city: args.city } : {};
 
     const settled = await Promise.allSettled(
