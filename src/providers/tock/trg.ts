@@ -24,6 +24,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { warnBrowserAutomation } from "../../core/warnings.js";
+import { parseReleaseAt } from "../../core/time.js";
 import {
   NotFoundError,
   ProviderError,
@@ -184,10 +185,18 @@ function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function slotTimestamp(value: unknown): boolean {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/.test(value)) return false;
+  try {
+    parseReleaseAt(/[+-]\d{2}:?\d{2}$|Z$/.test(value) ? value : `${value}Z`);
+    return true;
+  } catch { return false; }
+}
+
 function availability(value: unknown): boolean {
   return record(value) && typeof value.available === "boolean" &&
     (value.network === "tock" || value.network === "opentable") && typeof value.venue === "string" &&
-    ((!value.available && value.bookable_times === undefined) || (Array.isArray(value.bookable_times) && value.bookable_times.every(t => typeof t === "string"))) &&
+    ((!value.available && value.bookable_times === undefined) || (Array.isArray(value.bookable_times) && value.bookable_times.every(slotTimestamp))) &&
     ["url", "reason", "slot_at"].every(key => value[key] === undefined || typeof value[key] === "string");
 }
 

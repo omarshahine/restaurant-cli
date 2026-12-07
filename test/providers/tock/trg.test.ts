@@ -15,7 +15,7 @@ async function reply(call: Promise<unknown>, value: unknown) {
   child.stdout.write(JSON.stringify(value)); child.emit("close", 0);
   return call;
 }
-it.each([null, {}, { available: "false" }, { available: true, network: "tock", venue: "venue" }, { available: true, bookable_times: [null] }])("rejects malformed availability %j", async raw => {
+it.each([null, {}, { available: "false" }, { available: true, network: "tock", venue: "venue" }, { available: true, bookable_times: [null] }, { available: true, network: "tock", venue: "venue", bookable_times: ["invalid"] }])("rejects malformed availability %j", async raw => {
   await expect(reply(trgAvailabilityCheck("venue", "2035-01-01", 2), raw)).rejects.toMatchObject({ name: "ProviderError", provider: "tock" });
 });
 it.each([null, { results: [{}] }, { results: [null] }])("rejects malformed search %j", async raw => {
@@ -29,6 +29,10 @@ it("preserves empty search results", async () => {
 });
 it("preserves empty availability", async () => {
   await expect(reply(trgAvailabilityCheck("venue", "2035-01-01", 2), { available: false, network: "tock", venue: "venue" })).resolves.toMatchObject({ available: false });
+});
+it("preserves valid local and offset slot timestamps", async () => {
+  const raw = { available: true, network: "tock", venue: "venue", bookable_times: ["2035-01-01T19:00", "2035-01-01T19:00:00Z", "2035-01-01T19:00-0500"] };
+  await expect(reply(trgAvailabilityCheck("venue", "2035-01-01", 2), raw)).resolves.toEqual(raw);
 });
 it("decodes UTF-8 across chunks", async () => {
   const call = trgRestaurantsList("venue");
