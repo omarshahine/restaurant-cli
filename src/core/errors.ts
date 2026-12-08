@@ -38,7 +38,7 @@ export class AuthError extends RestaurantCliError {
 }
 
 export class ProviderError extends RestaurantCliError {
-  constructor(message: string, public readonly provider: string, public readonly retryable = false) {
+  constructor(message: string, public readonly provider: string, public readonly retryable = false, public readonly retryAfterMs?: number) {
     super(message, "provider", 5);
     this.name = "ProviderError";
   }

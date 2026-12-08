@@ -2,7 +2,7 @@ import { setTimeout } from "node:timers/promises";
 import { defineCommand } from "citty";
 import { buildRegistry } from "../../providers/bootstrap.js";
 import { loadConfig } from "../../core/config.js";
-import { CapabilityError, isTransientError } from "../../core/errors.js";
+import { CapabilityError, ProviderError, isTransientError } from "../../core/errors.js";
 import { credentialsFor } from "../credentials.js";
 import { confirmTTY } from "../prompts.js";
 import { AGENT_ARGS, emit, emitError, parseAgentArgs } from "../output.js";
@@ -87,13 +87,20 @@ export const bookCommand = defineCommand({
       if (!provider.capabilities.list) throw new CapabilityError(provider.id, "list (required by --idempotent)");
       // Retry only the read. Exhaustion must fail closed before any booking.
       let existing: Reservation[] = [];
+      let remainingWaitMs = 5_000;
       for (let attempt = 0; ; attempt++) {
         try {
           existing = await provider.listReservations(creds);
           break;
         } catch (error) {
           if (attempt === 2 || !isTransientError(error)) throw error;
-          await setTimeout(200 * 2 ** attempt);
+          const delayMs = Math.max(200 * 2 ** attempt,
+            error instanceof ProviderError ? error.retryAfterMs ?? 0 : 0);
+          if (!Number.isFinite(delayMs) || delayMs > remainingWaitMs) {
+            throw new ProviderError("Reservation lookup Retry-After exceeds the remaining 5-second retry wait budget; retry later. No booking was attempted.", providerId);
+          }
+          remainingWaitMs -= delayMs;
+          await setTimeout(delayMs);
         }
       }
       const match = existing.find(

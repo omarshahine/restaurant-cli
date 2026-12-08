@@ -144,6 +144,7 @@ export async function listReservations(creds: Credentials): Promise<Reservation[
       `Resy reservations lookup failed: ${(e as Error).message}`,
       "resy",
       isTransientError(e),
+      e instanceof ProviderError ? e.retryAfterMs : undefined,
     );
   }
   return parseReservationsResponse(raw);

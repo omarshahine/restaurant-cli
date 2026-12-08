@@ -112,3 +112,16 @@ it("refuses a stale write and leaves a replacement owner intact", async () => {
     expect(readdirSync(`${configPath()}.lock`)).toEqual(["owner-replacement.json"]);
   } finally { vi.unstubAllEnvs(); }
 });
+
+it.each([true, false])("recovers an invalid-PID owner using %s timestamp metadata", async timestamp => {
+  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-invalid-")));
+  try {
+    const lock = `${configPath()}.lock`;
+    mkdirSync(lock, { recursive: true });
+    const owner = join(lock, "owner-invalid.json");
+    writeFileSync(owner, JSON.stringify({ pid: 0, ...(timestamp ? { createdAt: 0 } : {}) }));
+    if (!timestamp) utimesSync(owner, new Date(0), new Date(0));
+    await updateConfig(config => upsertProvider(config, "alpha", {}));
+    expect(loadConfig().providers).toHaveProperty("alpha");
+  } finally { vi.unstubAllEnvs(); }
+});

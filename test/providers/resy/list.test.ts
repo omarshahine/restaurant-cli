@@ -137,3 +137,17 @@ it.each([[401, false], [403, false], [408, true], [429, true], [503, true]])("ma
   await expect(resyProvider.listReservations({ apiKey: "synthetic-key", authToken: "synthetic-token" }))
     .rejects.toMatchObject({ retryable });
 });
+
+it.each([429, 503])("preserves Retry-After seconds for HTTP %s through the list wrapper", async status => {
+  nock("https://api.resy.com").get("/3/user/reservations").reply(status, "cooldown", { "Retry-After": "2" });
+  await expect(resyProvider.listReservations({ apiKey: "synthetic-key", authToken: "synthetic-token" }))
+    .rejects.toMatchObject({ retryable: true, retryAfterMs: 2_000 });
+});
+
+it("preserves a Retry-After HTTP date", async () => {
+  const future = new Date(Date.now() + 60_000).toUTCString();
+  nock("https://api.resy.com").get("/3/user/reservations").reply(503, "cooldown", { "Retry-After": future });
+  const error = await resyProvider.listReservations({ apiKey: "synthetic-key", authToken: "synthetic-token" }).catch(error => error);
+  expect(error.retryAfterMs).toBeGreaterThan(58_000);
+  expect(error.retryAfterMs).toBeLessThanOrEqual(60_000);
+});
