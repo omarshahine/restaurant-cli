@@ -98,18 +98,32 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
       if (Date.now() >= deadline) throw new ConfigError("Config is locked by another setup process; retry after it finishes.");
       await setTimeout(20);
     }
-    saveConfig(update(loadConfig()));
+    const updated = update(loadConfig());
+    if (!ownsConfigLock(lock, owner)) throw new ConfigError("Config lock ownership was lost; retry setup.");
+    saveConfig(updated);
   } finally {
     const directory = acquired ? lock : candidate;
-    unlinkSync(join(directory, owner));
-    rmdirSync(directory);
+    if (ownsConfigLock(directory, owner)) {
+      unlinkSync(join(directory, owner));
+      rmdirSync(directory);
+    }
+  }
+}
+
+function ownsConfigLock(lock: string, owner: string): boolean {
+  try {
+    const entries = readdirSync(lock);
+    return entries.length === 1 && entries[0] === owner;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
 }
 
 function recoverConfigLock(lock: string): void {
   const entries = readdirSync(lock);
-  // Setup transactions are synchronous and short. A five-minute lease
-  // bounds PID-reuse blocking; older records fall back to file age.
+  // Age alone cannot distinguish PID reuse from a suspended live owner.
+  // Recover recorded owners only after expiry and confirmed process exit.
   if (entries.length === 0) {
     if (Date.now() - statSync(lock).mtimeMs > 30_000) rmdirSync(lock);
     return;
@@ -121,13 +135,11 @@ function recoverConfigLock(lock: string): void {
     const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; createdAt?: unknown };
     const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
       ? record.createdAt : statSync(owner).mtimeMs;
-    if (Date.now() - createdAt > 5 * 60_000) {
-      stale = true;
-    } else if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid < 1) {
+    if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid < 1) {
       stale = Date.now() - statSync(owner).mtimeMs > 30_000;
     } else {
       try { process.kill(record.pid, 0); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ESRCH") stale = true;
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") stale = Date.now() - createdAt > 5 * 60_000;
         else if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
       }
     }

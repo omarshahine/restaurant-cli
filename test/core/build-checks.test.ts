@@ -69,6 +69,6 @@ it("allows production install when only the development runtime is unsupported",
   }));
   const result = spawnSync(process.platform === "win32" ? "npm.cmd" : "npm",
     ["install", "--omit=dev", "--ignore-scripts", "--package-lock=false", "--no-audit", "--no-fund", "--offline"],
-    { cwd: root, encoding: "utf8", timeout: 30_000 });
+    { cwd: root, encoding: "utf8", timeout: 30_000, shell: process.platform === "win32" });
   expect(result.status, result.stderr).toBe(0);
 });

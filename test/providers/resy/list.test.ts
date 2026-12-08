@@ -131,3 +131,9 @@ describe("providers/resy/list — provider.listReservations", () => {
     expect(rs[0]!.time).toBe("19:00");
   });
 });
+
+it.each([[401, false], [403, false], [408, true], [429, true], [503, true]])("marks HTTP %s retryable=%s through the list wrapper", async (status, retryable) => {
+  nock("https://api.resy.com").get("/3/user/reservations").reply(status as number, "synthetic response");
+  await expect(resyProvider.listReservations({ apiKey: "synthetic-key", authToken: "synthetic-token" }))
+    .rejects.toMatchObject({ retryable });
+});

@@ -2,7 +2,7 @@ import { setTimeout } from "node:timers/promises";
 import { defineCommand } from "citty";
 import { buildRegistry } from "../../providers/bootstrap.js";
 import { loadConfig } from "../../core/config.js";
-import { CapabilityError } from "../../core/errors.js";
+import { CapabilityError, isTransientError } from "../../core/errors.js";
 import { credentialsFor } from "../credentials.js";
 import { confirmTTY } from "../prompts.js";
 import { AGENT_ARGS, emit, emitError, parseAgentArgs } from "../output.js";
@@ -92,7 +92,7 @@ export const bookCommand = defineCommand({
           existing = await provider.listReservations(creds);
           break;
         } catch (error) {
-          if (attempt === 2) throw error;
+          if (attempt === 2 || !isTransientError(error)) throw error;
           await setTimeout(200 * 2 ** attempt);
         }
       }

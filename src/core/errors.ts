@@ -38,7 +38,7 @@ export class AuthError extends RestaurantCliError {
 }
 
 export class ProviderError extends RestaurantCliError {
-  constructor(message: string, public readonly provider: string) {
+  constructor(message: string, public readonly provider: string, public readonly retryable = false) {
     super(message, "provider", 5);
     this.name = "ProviderError";
   }
@@ -75,4 +75,14 @@ export class UsageError extends RestaurantCliError {
     super(message, "usage", 2);
     this.name = "UsageError";
   }
+}
+
+/** Retry only explicit transient responses and recognized transport failures. */
+export function isTransientError(error: unknown): boolean {
+  if (error instanceof ProviderError) return error.retryable;
+  if (!(error instanceof Error)) return false;
+  if (["AbortError", "TimeoutError"].includes(error.name)) return true;
+  const code = (error as NodeJS.ErrnoException).code;
+  if (code && ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"].includes(code)) return true;
+  return error instanceof TypeError && error.message === "fetch failed";
 }

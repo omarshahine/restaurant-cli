@@ -1,9 +1,9 @@
 import { expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, writeFileSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { configPath, loadConfig, updateConfig, upsertProvider } from "../../src/core/config.js";
+import { configPath, saveConfig, loadConfig, updateConfig, upsertProvider } from "../../src/core/config.js";
 
 it("recovers setup after the lock owner crashes", async () => {
   const root = mkdtempSync(join(tmpdir(), "restaurant-config-crash-"));
@@ -16,6 +16,10 @@ it("recovers setup after the lock owner crashes", async () => {
   });
   vi.stubEnv("XDG_CONFIG_HOME", root);
   try {
+    const lock = `${configPath()}.lock`;
+    const owner = join(lock, readdirSync(lock)[0]!);
+    const record = JSON.parse(readFileSync(owner, "utf8"));
+    writeFileSync(owner, JSON.stringify({ ...record, createdAt: 0 }));
     await Promise.all([updateConfig(config => upsertProvider(config, "alpha", {})), updateConfig(config => upsertProvider(config, "beta", {}))]);
     expect(Object.keys(loadConfig().providers).sort()).toEqual(["alpha", "beta"]);
   } finally { vi.unstubAllEnvs(); }
@@ -58,8 +62,7 @@ it("retains both setup patches across simultaneous processes", async () => {
   finally { vi.unstubAllEnvs(); }
 });
 
-// A live PID may belong to a different process after the original owner exits.
-it.each([true, false])("recovers an expired lock with a live PID (timestamp: %s)", async timestamp => {
+it.each([true, false])("recovers an expired lock with a dead PID (timestamp: %s)", async timestamp => {
   vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-expired-")));
   try {
     const lock = `${configPath()}.lock`;
@@ -67,7 +70,45 @@ it.each([true, false])("recovers an expired lock with a live PID (timestamp: %s)
     const owner = join(lock, "owner-synthetic.json");
     writeFileSync(owner, JSON.stringify({ pid: process.pid, ...(timestamp ? { createdAt: 0 } : {}) }));
     if (!timestamp) utimesSync(owner, new Date(0), new Date(0));
-    await updateConfig(config => upsertProvider(config, "alpha", {}));
+    const kill = vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
+    try { await updateConfig(config => upsertProvider(config, "alpha", {})); }
+    finally { kill.mockRestore(); }
     expect(loadConfig().providers).toHaveProperty("alpha");
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("waits for an expired live owner instead of stealing its lock", async () => {
+  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-live-")));
+  try {
+    const lock = `${configPath()}.lock`;
+    mkdirSync(lock, { recursive: true });
+    writeFileSync(join(lock, "owner-live.json"), JSON.stringify({ pid: process.pid, createdAt: 0 }));
+    let released = false;
+    const release = new Promise<void>(resolve => setTimeout(() => {
+      renameSync(lock, `${lock}.retired`);
+      released = true;
+      resolve();
+    }, 80));
+    await Promise.all([release, updateConfig(config => {
+      expect(released).toBe(true);
+      return upsertProvider(config, "alpha", {});
+    })]);
+    expect(loadConfig().providers).toHaveProperty("alpha");
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("refuses a stale write and leaves a replacement owner intact", async () => {
+  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-token-")));
+  try {
+    await expect(updateConfig(config => {
+      const lock = `${configPath()}.lock`;
+      renameSync(lock, `${lock}.retired`);
+      mkdirSync(lock);
+      writeFileSync(join(lock, "owner-replacement.json"), JSON.stringify({ pid: process.pid }));
+      saveConfig(upsertProvider(config, "beta", {}));
+      return upsertProvider(config, "alpha", {});
+    })).rejects.toThrow("ownership was lost");
+    expect(Object.keys(loadConfig().providers)).toEqual(["beta"]);
+    expect(readdirSync(`${configPath()}.lock`)).toEqual(["owner-replacement.json"]);
   } finally { vi.unstubAllEnvs(); }
 });

@@ -201,6 +201,7 @@ export class ResyClient {
         throw new ProviderError(
           `Resy ${method} ${path} → ${res.status}: ${text.slice(0, 500)}`,
           "resy",
+          res.status === 408 || res.status === 429 || res.status >= 500,
         );
       }
       try {

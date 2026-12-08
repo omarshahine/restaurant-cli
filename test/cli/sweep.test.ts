@@ -14,6 +14,7 @@ vi.mock("../../src/core/config.js", () => ({ loadConfig: () => mocks.config, con
 vi.mock("../../src/cli/credentials.js", () => ({ credentialsFor: () => ({}) }));
 vi.mock("../../src/cli/prompts.js", () => ({ confirmTTY: async () => false }));
 vi.mock("../../src/scheduler/at.js", () => ({ createAtScheduler: () => ({ schedule: mocks.schedule, list: mocks.list, healthCheck: async () => ({ ok: true }), logFilePath: () => "log" }) }));
+import { ProviderError } from "../../src/core/errors.js";
 import { bookCommand } from "../../src/cli/commands/book.js";
 import { earliestCommand } from "../../src/cli/commands/earliest.js";
 import { searchCommand } from "../../src/cli/commands/search.js";
@@ -42,23 +43,29 @@ describe("follow-up command regressions", () => {
     expect(mocks.providers[0].book).not.toHaveBeenCalled();
   });
   it("stops idempotent booking on a failed lookup", async () => {
-    mocks.providers[0].listReservations.mockRejectedValue(new Error("lookup failed"));
+    mocks.providers[0].listReservations.mockRejectedValue(new ProviderError("lookup failed", "alpha", true));
     await expect(run(bookCommand, { ...args, yes: true, idempotent: true })).rejects.toThrow("lookup failed");
     expect(mocks.providers[0].book).not.toHaveBeenCalled();
     expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(3);
   });
   it("retries a transient duplicate lookup before booking once", async () => {
-    mocks.providers[0].listReservations.mockRejectedValueOnce(new Error("temporary failure"));
+    mocks.providers[0].listReservations.mockRejectedValueOnce(new ProviderError("temporary failure", "alpha", true));
     await run(bookCommand, { ...args, yes: true, idempotent: true });
     expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(2);
     expect(mocks.providers[0].book).toHaveBeenCalledTimes(1);
   });
   it("returns a duplicate found after a transient lookup failure", async () => {
-    mocks.providers[0].listReservations.mockRejectedValueOnce(new Error("temporary failure"))
+    mocks.providers[0].listReservations.mockRejectedValueOnce(new ProviderError("temporary failure", "alpha", true))
       .mockResolvedValueOnce([{ id: "existing", venueId: args.venue, date: args.date, time: args.time, partySize: 2 }]);
     await run(bookCommand, { ...args, yes: true, idempotent: true });
     expect(mocks.providers[0].book).not.toHaveBeenCalled();
     expect(JSON.parse(stdout.mock.calls[0]![0] as string)).toHaveProperty("reservationId", "existing");
+  });
+  it("does not retry rejected credentials", async () => {
+    mocks.providers[0].listReservations.mockRejectedValue(new ProviderError("credential rejected", "alpha"));
+    await expect(run(bookCommand, { ...args, yes: true, idempotent: true })).rejects.toThrow("credential rejected");
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(1);
+    expect(mocks.providers[0].book).not.toHaveBeenCalled();
   });
   it("rejects unsupported duplicate checks", async () => {
     mocks.providers[0].capabilities.list = false;

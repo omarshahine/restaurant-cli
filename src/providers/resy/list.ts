@@ -1,5 +1,5 @@
 import type { Credentials, Reservation } from "../types.js";
-import { ProviderError } from "../../core/errors.js";
+import { ProviderError, isTransientError } from "../../core/errors.js";
 import { ResyClient } from "./client.js";
 import { resyCredentials } from "./auth.js";
 import { parseResyTime } from "./availability.js";
@@ -143,6 +143,7 @@ export async function listReservations(creds: Credentials): Promise<Reservation[
     throw new ProviderError(
       `Resy reservations lookup failed: ${(e as Error).message}`,
       "resy",
+      isTransientError(e),
     );
   }
   return parseReservationsResponse(raw);
