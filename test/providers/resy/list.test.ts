@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import nock from "nock";
 import {
   extractVenueNameFromShare,
@@ -9,6 +9,7 @@ import { resyProvider } from "../../../src/providers/resy/provider.js";
 
 afterEach(() => {
   nock.cleanAll();
+  vi.restoreAllMocks();
 });
 
 describe("providers/resy/list — pure parser", () => {
@@ -145,9 +146,9 @@ it.each([429, 503])("preserves Retry-After seconds for HTTP %s through the list 
 });
 
 it("preserves a Retry-After HTTP date", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2035, 0, 1));
   const future = new Date(Date.now() + 60_000).toUTCString();
   nock("https://api.resy.com").get("/3/user/reservations").reply(503, "cooldown", { "Retry-After": future });
   const error = await resyProvider.listReservations({ apiKey: "synthetic-key", authToken: "synthetic-token" }).catch(error => error);
-  expect(error.retryAfterMs).toBeGreaterThan(58_000);
-  expect(error.retryAfterMs).toBeLessThanOrEqual(60_000);
+  expect(error.retryAfterMs).toBe(60_000);
 });

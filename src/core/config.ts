@@ -134,7 +134,9 @@ function recoverConfigLock(lock: string): void {
   let stale = false;
   try {
     const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; createdAt?: unknown };
+    // Allow small clock adjustments, but do not trust corrupt future dates.
     const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
+      && record.createdAt <= Date.now() + 5_000
       ? record.createdAt : statSync(owner).mtimeMs;
     if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid < 1) {
       stale = Date.now() - createdAt > 30_000;

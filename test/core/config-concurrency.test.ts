@@ -125,3 +125,16 @@ it.each([true, false])("recovers an invalid-PID owner using %s timestamp metadat
     expect(loadConfig().providers).toHaveProperty("alpha");
   } finally { vi.unstubAllEnvs(); }
 });
+
+it("recovers an invalid-PID lock with a corrupt future timestamp by file age", async () => {
+  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-future-")));
+  try {
+    const lock = `${configPath()}.lock`;
+    mkdirSync(lock, { recursive: true });
+    const owner = join(lock, "owner-invalid.json");
+    writeFileSync(owner, JSON.stringify({ pid: 0, createdAt: Date.now() + 86_400_000 }));
+    utimesSync(owner, new Date(0), new Date(0));
+    await updateConfig(config => upsertProvider(config, "alpha", {}));
+    expect(loadConfig().providers).toHaveProperty("alpha");
+  } finally { vi.unstubAllEnvs(); }
+});
