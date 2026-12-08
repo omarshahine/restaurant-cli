@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { configPath, saveConfig, loadConfig, updateConfig, upsertProvider } from "../../src/core/config.js";
 
-it("recovers setup after the lock owner crashes", async () => {
+it("immediately recovers a fresh lock after the owner crashes", async () => {
   const root = mkdtempSync(join(tmpdir(), "restaurant-config-crash-"));
   const code = `import { updateConfig } from './src/core/config.ts';
     await updateConfig(() => { process.exit(17); });`;
@@ -19,7 +19,7 @@ it("recovers setup after the lock owner crashes", async () => {
     const lock = `${configPath()}.lock`;
     const owner = join(lock, readdirSync(lock)[0]!);
     const record = JSON.parse(readFileSync(owner, "utf8"));
-    writeFileSync(owner, JSON.stringify({ ...record, createdAt: 0 }));
+    expect(Date.now() - record.createdAt).toBeLessThan(10_000);
     await Promise.all([updateConfig(config => upsertProvider(config, "alpha", {})), updateConfig(config => upsertProvider(config, "beta", {}))]);
     expect(Object.keys(loadConfig().providers).sort()).toEqual(["alpha", "beta"]);
   } finally { vi.unstubAllEnvs(); }

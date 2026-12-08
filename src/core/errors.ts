@@ -77,12 +77,19 @@ export class UsageError extends RestaurantCliError {
   }
 }
 
+const TRANSIENT_TRANSPORT_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET"]);
+
 /** Retry only explicit transient responses and recognized transport failures. */
 export function isTransientError(error: unknown): boolean {
   if (error instanceof ProviderError) return error.retryable;
   if (!(error instanceof Error)) return false;
   if (["AbortError", "TimeoutError"].includes(error.name)) return true;
   const code = (error as NodeJS.ErrnoException).code;
-  if (code && ["ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "EAI_AGAIN", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET"].includes(code)) return true;
-  return error instanceof TypeError && error.message === "fetch failed";
+  if (code && TRANSIENT_TRANSPORT_CODES.has(code)) return true;
+  // Fetch wraps transport and permanent TLS errors in the same TypeError.
+  // Only retry a wrapped failure when its cause has a known transient code.
+  const cause = error.cause;
+  if (!cause || typeof cause !== "object") return false;
+  const causeCode = (cause as NodeJS.ErrnoException).code;
+  return typeof causeCode === "string" && TRANSIENT_TRANSPORT_CODES.has(causeCode);
 }

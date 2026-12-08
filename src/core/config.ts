@@ -123,7 +123,8 @@ function ownsConfigLock(lock: string, owner: string): boolean {
 function recoverConfigLock(lock: string): void {
   const entries = readdirSync(lock);
   // Age alone cannot distinguish PID reuse from a suspended live owner.
-  // Recover recorded owners only after expiry and confirmed process exit.
+  // Recover confirmed dead owners immediately; age is only a fallback
+  // for missing or invalid ownership records.
   if (entries.length === 0) {
     if (Date.now() - statSync(lock).mtimeMs > 30_000) rmdirSync(lock);
     return;
@@ -136,10 +137,10 @@ function recoverConfigLock(lock: string): void {
     const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
       ? record.createdAt : statSync(owner).mtimeMs;
     if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid < 1) {
-      stale = Date.now() - statSync(owner).mtimeMs > 30_000;
+      stale = Date.now() - createdAt > 30_000;
     } else {
       try { process.kill(record.pid, 0); } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ESRCH") stale = Date.now() - createdAt > 5 * 60_000;
+        if ((error as NodeJS.ErrnoException).code === "ESRCH") stale = true;
         else if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
       }
     }

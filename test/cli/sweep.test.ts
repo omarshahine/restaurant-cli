@@ -67,6 +67,20 @@ describe("follow-up command regressions", () => {
     expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(1);
     expect(mocks.providers[0].book).not.toHaveBeenCalled();
   });
+  it("retries a fetch connection reset", async () => {
+    const failure = new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+    mocks.providers[0].listReservations.mockRejectedValueOnce(failure);
+    await run(bookCommand, { ...args, yes: true, idempotent: true });
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(2);
+    expect(mocks.providers[0].book).toHaveBeenCalledTimes(1);
+  });
+  it.each(["CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", undefined])("does not retry a permanent or unclassified fetch failure (%s)", async code => {
+    const failure = new TypeError("fetch failed", { cause: Object.assign(new Error("TLS failure"), { code }) });
+    mocks.providers[0].listReservations.mockRejectedValue(failure);
+    await expect(run(bookCommand, { ...args, yes: true, idempotent: true })).rejects.toBe(failure);
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(1);
+    expect(mocks.providers[0].book).not.toHaveBeenCalled();
+  });
   it("rejects unsupported duplicate checks", async () => {
     mocks.providers[0].capabilities.list = false;
     await expect(run(bookCommand, { ...args, yes: true, idempotent: true })).rejects.toThrow(/list/);
