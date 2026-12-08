@@ -45,6 +45,20 @@ describe("follow-up command regressions", () => {
     mocks.providers[0].listReservations.mockRejectedValue(new Error("lookup failed"));
     await expect(run(bookCommand, { ...args, yes: true, idempotent: true })).rejects.toThrow("lookup failed");
     expect(mocks.providers[0].book).not.toHaveBeenCalled();
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(3);
+  });
+  it("retries a transient duplicate lookup before booking once", async () => {
+    mocks.providers[0].listReservations.mockRejectedValueOnce(new Error("temporary failure"));
+    await run(bookCommand, { ...args, yes: true, idempotent: true });
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(2);
+    expect(mocks.providers[0].book).toHaveBeenCalledTimes(1);
+  });
+  it("returns a duplicate found after a transient lookup failure", async () => {
+    mocks.providers[0].listReservations.mockRejectedValueOnce(new Error("temporary failure"))
+      .mockResolvedValueOnce([{ id: "existing", venueId: args.venue, date: args.date, time: args.time, partySize: 2 }]);
+    await run(bookCommand, { ...args, yes: true, idempotent: true });
+    expect(mocks.providers[0].book).not.toHaveBeenCalled();
+    expect(JSON.parse(stdout.mock.calls[0]![0] as string)).toHaveProperty("reservationId", "existing");
   });
   it("rejects unsupported duplicate checks", async () => {
     mocks.providers[0].capabilities.list = false;

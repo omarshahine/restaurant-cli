@@ -77,7 +77,7 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   const candidate = `${lock}.${randomUUID()}`;
   const owner = `owner-${randomUUID()}.json`;
   mkdirSync(candidate, { mode: 0o700 });
-  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid }), { mode: 0o600 });
+  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { mode: 0o600 });
   const deadline = Date.now() + 10_000;
   let acquired = false;
   try {
@@ -108,8 +108,8 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
 
 function recoverConfigLock(lock: string): void {
   const entries = readdirSync(lock);
-  // Old versions used an empty directory. Age also covers an incomplete
-  // owner record, but never overrides a known live owner's PID.
+  // Setup transactions are synchronous and short. A five-minute lease
+  // bounds PID-reuse blocking; older records fall back to file age.
   if (entries.length === 0) {
     if (Date.now() - statSync(lock).mtimeMs > 30_000) rmdirSync(lock);
     return;
@@ -118,8 +118,12 @@ function recoverConfigLock(lock: string): void {
   const owner = join(lock, entries[0]!);
   let stale = false;
   try {
-    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown };
-    if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid < 1) {
+    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; createdAt?: unknown };
+    const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
+      ? record.createdAt : statSync(owner).mtimeMs;
+    if (Date.now() - createdAt > 5 * 60_000) {
+      stale = true;
+    } else if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid < 1) {
       stale = Date.now() - statSync(owner).mtimeMs > 30_000;
     } else {
       try { process.kill(record.pid, 0); } catch (error) {

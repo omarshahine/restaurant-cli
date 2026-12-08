@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, utimesSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -56,4 +56,18 @@ it("retains both setup patches across simultaneous processes", async () => {
   vi.stubEnv("XDG_CONFIG_HOME", root);
   try { expect(Object.keys(loadConfig().providers).sort()).toEqual(["alpha", "beta"]); }
   finally { vi.unstubAllEnvs(); }
+});
+
+// A live PID may belong to a different process after the original owner exits.
+it.each([true, false])("recovers an expired lock with a live PID (timestamp: %s)", async timestamp => {
+  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-expired-")));
+  try {
+    const lock = `${configPath()}.lock`;
+    mkdirSync(lock, { recursive: true });
+    const owner = join(lock, "owner-synthetic.json");
+    writeFileSync(owner, JSON.stringify({ pid: process.pid, ...(timestamp ? { createdAt: 0 } : {}) }));
+    if (!timestamp) utimesSync(owner, new Date(0), new Date(0));
+    await updateConfig(config => upsertProvider(config, "alpha", {}));
+    expect(loadConfig().providers).toHaveProperty("alpha");
+  } finally { vi.unstubAllEnvs(); }
 });

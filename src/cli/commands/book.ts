@@ -1,3 +1,4 @@
+import { setTimeout } from "node:timers/promises";
 import { defineCommand } from "citty";
 import { buildRegistry } from "../../providers/bootstrap.js";
 import { loadConfig } from "../../core/config.js";
@@ -84,7 +85,17 @@ export const bookCommand = defineCommand({
     // the snipe fire-time path, which auto-passes --idempotent.
     if (args.idempotent && !agentArgs.dryRun) {
       if (!provider.capabilities.list) throw new CapabilityError(provider.id, "list (required by --idempotent)");
-      const existing = await provider.listReservations(creds);
+      // Retry only the read. Exhaustion must fail closed before any booking.
+      let existing: Reservation[] = [];
+      for (let attempt = 0; ; attempt++) {
+        try {
+          existing = await provider.listReservations(creds);
+          break;
+        } catch (error) {
+          if (attempt === 2) throw error;
+          await setTimeout(200 * 2 ** attempt);
+        }
+      }
       const match = existing.find(
         (r) =>
           isLive(r) &&
