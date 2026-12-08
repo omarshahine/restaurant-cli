@@ -145,7 +145,7 @@
     "runtime": {
       "name": "node",
       "version": ">=22.18.0",
-      "onFail": "error"
+      "onFail": "warn"
     }
   }
 }

@@ -77,7 +77,7 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   const candidate = `${lock}.${randomUUID()}`;
   const owner = `owner-${randomUUID()}.json`;
   mkdirSync(candidate, { mode: 0o700 });
-  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid }), { mode: 0o600 });
+  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { mode: 0o600 });
   const deadline = Date.now() + 10_000;
   let acquired = false;
   try {
@@ -98,18 +98,33 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
       if (Date.now() >= deadline) throw new ConfigError("Config is locked by another setup process; retry after it finishes.");
       await setTimeout(20);
     }
-    saveConfig(update(loadConfig()));
+    const updated = update(loadConfig());
+    if (!ownsConfigLock(lock, owner)) throw new ConfigError("Config lock ownership was lost; retry setup.");
+    saveConfig(updated);
   } finally {
     const directory = acquired ? lock : candidate;
-    unlinkSync(join(directory, owner));
-    rmdirSync(directory);
+    if (ownsConfigLock(directory, owner)) {
+      unlinkSync(join(directory, owner));
+      rmdirSync(directory);
+    }
+  }
+}
+
+function ownsConfigLock(lock: string, owner: string): boolean {
+  try {
+    const entries = readdirSync(lock);
+    return entries.length === 1 && entries[0] === owner;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
 }
 
 function recoverConfigLock(lock: string): void {
   const entries = readdirSync(lock);
-  // Old versions used an empty directory. Age also covers an incomplete
-  // owner record, but never overrides a known live owner's PID.
+  // Age alone cannot distinguish PID reuse from a suspended live owner.
+  // Recover confirmed dead owners immediately; age is only a fallback
+  // for missing or invalid ownership records.
   if (entries.length === 0) {
     if (Date.now() - statSync(lock).mtimeMs > 30_000) rmdirSync(lock);
     return;
@@ -118,9 +133,13 @@ function recoverConfigLock(lock: string): void {
   const owner = join(lock, entries[0]!);
   let stale = false;
   try {
-    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown };
+    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; createdAt?: unknown };
+    // Allow small clock adjustments, but do not trust corrupt future dates.
+    const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
+      && record.createdAt <= Date.now() + 5_000
+      ? record.createdAt : statSync(owner).mtimeMs;
     if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid < 1) {
-      stale = Date.now() - statSync(owner).mtimeMs > 30_000;
+      stale = Date.now() - createdAt > 30_000;
     } else {
       try { process.kill(record.pid, 0); } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ESRCH") stale = true;

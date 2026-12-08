@@ -13,6 +13,13 @@ import type { ResyCredentials } from "./schemas.js";
 const BASE_URL = "https://api.resy.com";
 const DEFAULT_TIMEOUT_MS = 15000;
 
+function retryAfterMs(value: string | null): number | undefined {
+  if (!value) return undefined;
+  if (/^\d+$/.test(value.trim())) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.max(0, date - Date.now()) : undefined;
+}
+
 /** Build the headers Resy expects on authenticated requests. */
 function buildHeaders(
   creds: ResyCredentials,
@@ -201,6 +208,8 @@ export class ResyClient {
         throw new ProviderError(
           `Resy ${method} ${path} → ${res.status}: ${text.slice(0, 500)}`,
           "resy",
+          res.status === 408 || res.status === 429 || res.status >= 500,
+          retryAfterMs(res.headers.get("retry-after")),
         );
       }
       try {

@@ -24,7 +24,9 @@ npx playwright install chromium
 The packaged CLI runs on Node 20 or later. Building from source, including a
 direct GitHub install, requires Node 22.18+, Node 24.11+, or Node 26+ because
 tsup 9 supports those Node release lines. CI builds with Node 22.18 and also
-runs the test suite and the built CLI on Node 20.
+runs the test suite and the built CLI on Node 20. The development-engine check
+warns on older runtimes so production installs can use verified prebuilt files
+on Node 20; building from source still requires a supported build runtime.
 
 ```bash
 git clone https://github.com/omarshahine/restaurant-cli.git

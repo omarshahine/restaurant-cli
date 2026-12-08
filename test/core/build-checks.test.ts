@@ -25,6 +25,7 @@ it("declares and tests the development Node floor separately from runtime suppor
   expect(pkg.devEngines.runtime.version).toBe(">=22.18.0");
   expect(readFileSync(".github/workflows/ci.yml", "utf8")).toContain("pnpm lint");
   expect(pkg.engines.node).toBe(">=20");
+  expect(pkg.devEngines.runtime.onFail).toBe("warn");
 });
 it("prepare rebuilds existing output", () => {
   const root = mkdtempSync(join(tmpdir(), "restaurant-prepare-"));
@@ -50,6 +51,24 @@ it("verifies prebuilt files when build dependencies are absent", () => {
   const invoke = (...args: string[]) => spawnSync(process.execPath, args, { cwd: root, encoding: "utf8" });
   expect(invoke("scripts/build-integrity.mjs", "--write").status).toBe(0);
   expect(invoke("scripts/prepare.mjs").status).toBe(0);
+  writeFileSync(join(root, "dist/src/extra.js"), "unexpected output");
+  expect(invoke("scripts/prepare.mjs").status).not.toBe(0);
+  expect(invoke("scripts/build-integrity.mjs", "--write").status).toBe(0);
+  expect(invoke("scripts/prepare.mjs").status).toBe(0);
   writeFileSync(join(root, "dist/src/example.js"), "incomplete output");
   expect(invoke("scripts/prepare.mjs").status).not.toBe(0);
+});
+
+it("allows production install when only the development runtime is unsupported", () => {
+  const root = mkdtempSync(join(tmpdir(), "restaurant-production-install-"));
+  const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+  // Force the development mismatch on every test runtime and exercise npm itself.
+  writeFileSync(join(root, "package.json"), JSON.stringify({
+    name: "synthetic-install-fixture", version: "1.0.0", engines: pkg.engines,
+    devEngines: { runtime: { ...pkg.devEngines.runtime, version: ">=999.0.0" } },
+  }));
+  const result = spawnSync(process.platform === "win32" ? "npm.cmd" : "npm",
+    ["install", "--omit=dev", "--ignore-scripts", "--package-lock=false", "--no-audit", "--no-fund", "--offline"],
+    { cwd: root, encoding: "utf8", timeout: 30_000, shell: process.platform === "win32" });
+  expect(result.status, result.stderr).toBe(0);
 });

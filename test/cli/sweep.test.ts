@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setTimeout as retryDelay } from "node:timers/promises";
+vi.mock("node:timers/promises", () => ({ setTimeout: vi.fn(async () => undefined) }));
+
 const mocks = vi.hoisted(() => ({
   providers: [] as any[],
   schedule: vi.fn(), list: vi.fn(),
@@ -14,6 +17,7 @@ vi.mock("../../src/core/config.js", () => ({ loadConfig: () => mocks.config, con
 vi.mock("../../src/cli/credentials.js", () => ({ credentialsFor: () => ({}) }));
 vi.mock("../../src/cli/prompts.js", () => ({ confirmTTY: async () => false }));
 vi.mock("../../src/scheduler/at.js", () => ({ createAtScheduler: () => ({ schedule: mocks.schedule, list: mocks.list, healthCheck: async () => ({ ok: true }), logFilePath: () => "log" }) }));
+import { ProviderError } from "../../src/core/errors.js";
 import { bookCommand } from "../../src/cli/commands/book.js";
 import { earliestCommand } from "../../src/cli/commands/earliest.js";
 import { searchCommand } from "../../src/cli/commands/search.js";
@@ -26,6 +30,7 @@ const args = { venue: "venue", date: "2035-01-01", time: "19:00", party: "2", pr
 describe("follow-up command regressions", () => {
   let stdout: ReturnType<typeof vi.spyOn>;
   beforeEach(() => {
+    vi.mocked(retryDelay).mockClear();
     mocks.providers = ["alpha", "beta"].map(id => ({ id, displayName: id,
       capabilities: { book: true, list: true, availability: true, search: true, snipe: true },
       book: vi.fn(async () => ({ ok: true })), listReservations: vi.fn(async () => []),
@@ -42,8 +47,55 @@ describe("follow-up command regressions", () => {
     expect(mocks.providers[0].book).not.toHaveBeenCalled();
   });
   it("stops idempotent booking on a failed lookup", async () => {
-    mocks.providers[0].listReservations.mockRejectedValue(new Error("lookup failed"));
+    mocks.providers[0].listReservations.mockRejectedValue(new ProviderError("lookup failed", "alpha", true));
     await expect(run(bookCommand, { ...args, yes: true, idempotent: true })).rejects.toThrow("lookup failed");
+    expect(mocks.providers[0].book).not.toHaveBeenCalled();
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(3);
+  });
+  it("retries a transient duplicate lookup before booking once", async () => {
+    mocks.providers[0].listReservations.mockRejectedValueOnce(new ProviderError("temporary failure", "alpha", true));
+    await run(bookCommand, { ...args, yes: true, idempotent: true });
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(2);
+    expect(mocks.providers[0].book).toHaveBeenCalledTimes(1);
+  });
+  it("returns a duplicate found after a transient lookup failure", async () => {
+    mocks.providers[0].listReservations.mockRejectedValueOnce(new ProviderError("temporary failure", "alpha", true))
+      .mockResolvedValueOnce([{ id: "existing", venueId: args.venue, date: args.date, time: args.time, partySize: 2 }]);
+    await run(bookCommand, { ...args, yes: true, idempotent: true });
+    expect(mocks.providers[0].book).not.toHaveBeenCalled();
+    expect(JSON.parse(stdout.mock.calls[0]![0] as string)).toHaveProperty("reservationId", "existing");
+  });
+  it("does not retry rejected credentials", async () => {
+    mocks.providers[0].listReservations.mockRejectedValue(new ProviderError("credential rejected", "alpha"));
+    await expect(run(bookCommand, { ...args, yes: true, idempotent: true })).rejects.toThrow("credential rejected");
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(1);
+    expect(mocks.providers[0].book).not.toHaveBeenCalled();
+  });
+  it("retries a fetch connection reset", async () => {
+    const failure = new TypeError("fetch failed", { cause: Object.assign(new Error("reset"), { code: "ECONNRESET" }) });
+    mocks.providers[0].listReservations.mockRejectedValueOnce(failure);
+    await run(bookCommand, { ...args, yes: true, idempotent: true });
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(2);
+    expect(mocks.providers[0].book).toHaveBeenCalledTimes(1);
+  });
+  it.each(["CERT_HAS_EXPIRED", "DEPTH_ZERO_SELF_SIGNED_CERT", undefined])("does not retry a permanent or unclassified fetch failure (%s)", async code => {
+    const failure = new TypeError("fetch failed", { cause: Object.assign(new Error("TLS failure"), { code }) });
+    mocks.providers[0].listReservations.mockRejectedValue(failure);
+    await expect(run(bookCommand, { ...args, yes: true, idempotent: true })).rejects.toBe(failure);
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(1);
+    expect(mocks.providers[0].book).not.toHaveBeenCalled();
+  });
+  it("honors Retry-After before retrying a lookup", async () => {
+    mocks.providers[0].listReservations.mockRejectedValueOnce(new ProviderError("cooldown", "alpha", true, 1_000));
+    await run(bookCommand, { ...args, yes: true, idempotent: true });
+    expect(retryDelay).toHaveBeenCalledWith(1_000);
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(2);
+    expect(mocks.providers[0].book).toHaveBeenCalledTimes(1);
+  });
+  it.each([6_000, 3_000])("fails closed when Retry-After %s exceeds the remaining wait budget", async delay => {
+    mocks.providers[0].listReservations.mockRejectedValue(new ProviderError("cooldown", "alpha", true, delay));
+    await expect(run(bookCommand, { ...args, yes: true, idempotent: true })).rejects.toThrow("retry wait budget");
+    expect(mocks.providers[0].listReservations).toHaveBeenCalledTimes(delay === 6_000 ? 1 : 2);
     expect(mocks.providers[0].book).not.toHaveBeenCalled();
   });
   it("rejects unsupported duplicate checks", async () => {
