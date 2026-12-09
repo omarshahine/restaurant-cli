@@ -203,15 +203,18 @@ export class ResyClient {
         headers: buildHeaders(this.creds, init.headers ?? {}),
         signal: ctrl.signal,
       });
-      const text = await res.text();
       if (!res.ok) {
+        // Headers already establish the HTTP failure. A broken response body
+        // must not replace its retry policy with a transport error.
+        const text = await res.text().catch(() => "Response body unavailable");
         throw new ProviderError(
           `Resy ${method} ${path} → ${res.status}: ${text.slice(0, 500)}`,
           "resy",
-          res.status === 408 || res.status === 429 || res.status >= 500,
+          [408, 429, 500, 502, 503, 504].includes(res.status),
           retryAfterMs(res.headers.get("retry-after")),
         );
       }
+      const text = await res.text();
       try {
         return text ? JSON.parse(text) : null;
       } catch {

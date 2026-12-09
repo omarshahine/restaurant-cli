@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import { setTimeout } from "node:timers/promises";
 import { atomicWrite } from "./atomic-file.js";
 import { homedir } from "node:os";
@@ -70,6 +71,19 @@ export function saveConfig(config: AppConfig): void {
   atomicWrite(configPath(), YAML.stringify(config));
 }
 
+/** Best-effort owner lifetime identity on systems with POSIX ps. */
+function processStartIdentity(pid: number): string | undefined {
+  try {
+    return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
+      env: { ...process.env, LC_ALL: "C" },
+    }).trim() || undefined;
+  } catch {
+    // Missing tools or inaccessible process metadata must never evict a live owner.
+    return undefined;
+  }
+}
+
 /** Serialize setup's entire read/merge/write transaction across CLI processes. */
 export async function updateConfig(update: (config: AppConfig) => AppConfig): Promise<void> {
   const lock = `${configPath()}.lock`;
@@ -77,7 +91,7 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   const candidate = `${lock}.${randomUUID()}`;
   const owner = `owner-${randomUUID()}.json`;
   mkdirSync(candidate, { mode: 0o700 });
-  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { mode: 0o600 });
+  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, createdAt: Date.now(), processStart: processStartIdentity(process.pid) }), { mode: 0o600 });
   const deadline = Date.now() + 10_000;
   let acquired = false;
   try {
@@ -122,8 +136,7 @@ function ownsConfigLock(lock: string, owner: string): boolean {
 
 function recoverConfigLock(lock: string): void {
   const entries = readdirSync(lock);
-  // Age alone cannot distinguish PID reuse from a suspended live owner.
-  // Recover confirmed dead owners immediately; age is only a fallback
+  // Recover confirmed dead or replaced owners immediately; age is only a fallback
   // for missing or invalid ownership records.
   if (entries.length === 0) {
     if (Date.now() - statSync(lock).mtimeMs > 30_000) rmdirSync(lock);
@@ -133,7 +146,7 @@ function recoverConfigLock(lock: string): void {
   const owner = join(lock, entries[0]!);
   let stale = false;
   try {
-    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; createdAt?: unknown };
+    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; createdAt?: unknown; processStart?: unknown };
     // Allow small clock adjustments, but do not trust corrupt future dates.
     const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
       && record.createdAt <= Date.now() + 5_000
@@ -141,7 +154,13 @@ function recoverConfigLock(lock: string): void {
     if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid < 1) {
       stale = Date.now() - createdAt > 30_000;
     } else {
-      try { process.kill(record.pid, 0); } catch (error) {
+      try {
+        process.kill(record.pid, 0);
+        if (typeof record.processStart === "string" && record.processStart.trim()) {
+          const currentStart = processStartIdentity(record.pid);
+          stale = currentStart !== undefined && currentStart !== record.processStart;
+        }
+      } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ESRCH") stale = true;
         else if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
       }

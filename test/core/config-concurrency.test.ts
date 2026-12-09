@@ -2,8 +2,33 @@ import { expect, it, vi } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { configPath, saveConfig, loadConfig, updateConfig, upsertProvider } from "../../src/core/config.js";
+
+it.each(["reused", "live", "unavailable"])("checks process lifetime conservatively (%s)", async identity => {
+  const reused = identity === "reused";
+  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-identity-")));
+  try {
+    const lock = `${configPath()}.lock`;
+    mkdirSync(lock, { recursive: true });
+    const processStart = execFileSync("ps", ["-p", String(process.pid), "-o", "lstart="], { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } }).trim();
+    writeFileSync(join(lock, "owner-synthetic.json"), JSON.stringify({
+      pid: process.pid, createdAt: Date.now(), processStart: reused ? "previous process lifetime" : processStart,
+    }));
+    if (identity === "unavailable") vi.stubEnv("PATH", "");
+    let released = false;
+    const release = new Promise<void>(resolve => setTimeout(() => {
+      if (!released) renameSync(lock, `${lock}.retired`);
+      released = true;
+      resolve();
+    }, 200));
+    await updateConfig(config => {
+      expect(released).toBe(!reused);
+      return upsertProvider(config, "alpha", {});
+    }).finally(async () => { released = true; await release; });
+    expect(loadConfig().providers).toHaveProperty("alpha");
+  } finally { vi.unstubAllEnvs(); }
+});
 
 it("immediately recovers a fresh lock after the owner crashes", async () => {
   const root = mkdtempSync(join(tmpdir(), "restaurant-config-crash-"));
