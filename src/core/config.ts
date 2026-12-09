@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, readlinkSync, rmdirSync, readdirSy
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { atomicWrite } from "./atomic-file.js";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import YAML from "yaml";
 import { ConfigError } from "./errors.js";
@@ -113,7 +113,7 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   const candidate = `${lock}.${randomUUID()}`;
   const owner = `owner-${randomUUID()}.json`;
   mkdirSync(candidate, { mode: 0o700 });
-  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, createdAt: Date.now(), processIdentity: processIdentity(process.pid), pidNamespace: process.platform === "linux" ? pidNamespace() : undefined }), { mode: 0o600 });
+  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, hostname: hostname(), createdAt: Date.now(), processIdentity: processIdentity(process.pid), pidNamespace: process.platform === "linux" ? pidNamespace() : undefined }), { mode: 0o600 });
   const deadline = Date.now() + 10_000;
   let acquired = false;
   try {
@@ -168,7 +168,7 @@ function recoverConfigLock(lock: string): void {
   const owner = join(lock, entries[0]!);
   let stale = false;
   try {
-    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; createdAt?: unknown; processIdentity?: unknown; pidNamespace?: unknown };
+    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; hostname?: unknown; createdAt?: unknown; processIdentity?: unknown; pidNamespace?: unknown };
     // Allow small clock adjustments, but do not trust corrupt future dates.
     const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
       && record.createdAt <= Date.now() + 5_000
@@ -177,16 +177,16 @@ function recoverConfigLock(lock: string): void {
       stale = Date.now() - createdAt > 30_000;
     } else {
       const currentNamespace = typeof record.pidNamespace === "string" ? pidNamespace() : null;
-      const sameNamespace = typeof record.pidNamespace === "string"
+      const sameHost = typeof record.hostname === "string" && record.hostname.length > 0 && record.hostname === hostname();
+      const sameNamespace = sameHost && typeof record.pidNamespace === "string"
         && record.pidNamespace === currentNamespace;
       // A foreign (or unknown) namespace makes both kill(pid, 0) and start
       // ticks refer to a different process. Neither can prove this owner died.
-      if ((process.platform === "linux" || record.pidNamespace !== undefined) && !sameNamespace) {
-        const previousBoot = typeof record.pidNamespace === "string"
+      if ((process.platform === "linux" || record.pidNamespace !== undefined || (record.hostname !== undefined && !sameHost)) && !sameNamespace) {
+        const previousBoot = sameHost && typeof record.pidNamespace === "string"
           && PID_NAMESPACE_PATTERN.test(record.pidNamespace) && currentNamespace !== null
           && record.pidNamespace.split(":")[1] !== currentNamespace.split(":")[1];
-        // Unverifiable records have a bounded lease rather than blocking setup
-        // forever. The ownership check before saving fences a reclaimed owner.
+        // Unverifiable records have a bounded lease rather than blocking setup forever.
         stale = previousBoot || Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
       } else try {
         process.kill(record.pid, 0);

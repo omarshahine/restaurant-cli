@@ -6,6 +6,9 @@ import { join } from "node:path";
 
 const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0 }));
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn(() => "original wall-clock start") }));
+vi.mock("node:os", async importOriginal => ({
+  ...await importOriginal<typeof import("node:os")>(), hostname: () => "synthetic-local-host",
+}));
 vi.mock("node:fs", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs")>();
   return { ...fs, readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
@@ -89,6 +92,7 @@ it("recovers a reused Linux PID using start ticks", async () => {
   const record = JSON.parse(readFileSync(join(lock, "owner-synthetic.json"), "utf8"));
   expect(record.processIdentity).toBe("linux:11111111-1111-4111-8111-111111111111:100");
   expect(record.pidNamespace).toBe("linux:11111111-1111-4111-8111-111111111111:pid:[111]");
+  expect(record.hostname).toBe("synthetic-local-host");
   state.ticks = "200";
   await updateConfig(config => upsertProvider(config, "alpha", {}));
   expect(loadConfig().providers).toHaveProperty("alpha");
@@ -194,4 +198,31 @@ it("recovers a dead PID in the verified namespace", async () => {
   vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
   await updateConfig(config => upsertProvider(config, "alpha", {}));
   expect(loadConfig().providers).toHaveProperty("alpha");
+});
+
+it.each(["foreign", "unknown"])("preserves a fresh different-boot lock with %s host identity", async host => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  record.pidNamespace = "linux:22222222-2222-4222-8222-222222222222:pid:[111]";
+  if (host === "foreign") record.hostname = "synthetic-remote-host";
+  else delete record.hostname;
+  writeFileSync(owner, JSON.stringify(record));
+  await expectLiveOwnerPreserved(lock);
+});
+
+it("recovers a foreign-host lock only after its lease expires", async () => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  record.hostname = "synthetic-remote-host";
+  record.createdAt = Date.now() - 5 * 60_000 - 1;
+  writeFileSync(owner, JSON.stringify(record));
+  state.ticks = "200";
+  const kill = vi.spyOn(process, "kill");
+  await updateConfig(config => upsertProvider(config, "alpha", {}));
+  expect(loadConfig().providers).toHaveProperty("alpha");
+  expect(kill).not.toHaveBeenCalled();
 });
