@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, renameSync, utimesSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -143,16 +143,49 @@ it.each(["unavailable now", "unavailable at acquisition", "legacy"])("preserves 
   expect(kill).not.toHaveBeenCalled();
 });
 
-it("preserves a lock from a different boot with the same namespace inode", async () => {
+it.each(["previous boot", "legacy", "missing at acquisition", "unavailable now", "foreign namespace", "missing timestamp", "future timestamp", "missing start ticks", "unreadable start ticks", "denied PID probe"])("recovers an unverifiable lock after %s", async metadata => {
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
   const record = JSON.parse(readFileSync(owner, "utf8"));
-  record.pidNamespace = "linux:22222222-2222-4222-8222-222222222222:pid:[111]";
+  if (metadata === "previous boot") {
+    record.pidNamespace = "linux:22222222-2222-4222-8222-222222222222:pid:[111]";
+  } else {
+    // Five minutes is the recovery bound for unverifiable owner records.
+    record.createdAt = Date.now() - 5 * 60_000 - 1;
+    if (metadata === "legacy") delete record.pidNamespace;
+    if (metadata === "missing at acquisition") record.pidNamespace = null;
+    if (metadata === "unavailable now") state.namespaceUnavailable = true;
+    if (metadata === "foreign namespace") state.namespace = "pid:[222]";
+    if (metadata === "missing start ticks") delete record.processIdentity;
+    if (metadata === "unreadable start ticks") state.malformed = true;
+    if (metadata === "missing timestamp" || metadata === "future timestamp") {
+      record.pidNamespace = null;
+      if (metadata === "missing timestamp") delete record.createdAt;
+      else record.createdAt = Date.now() + 86_400_000;
+    }
+  }
   writeFileSync(owner, JSON.stringify(record));
-  const kill = vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
+  if (metadata === "missing timestamp" || metadata === "future timestamp") utimesSync(owner, new Date(0), new Date(0));
+  // Make the pre-fix acquisition timeout deterministic without waiting 10 seconds.
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now += 1000);
+  const kill = vi.spyOn(process, "kill");
+  if (metadata === "denied PID probe") kill.mockImplementation(() => { throw Object.assign(new Error("denied"), { code: "EPERM" }); });
+  await updateConfig(config => upsertProvider(config, "alpha", {}));
+  expect(loadConfig().providers).toHaveProperty("alpha");
+  if (["missing start ticks", "unreadable start ticks", "denied PID probe"].includes(metadata)) expect(kill).toHaveBeenCalled();
+  else expect(kill).not.toHaveBeenCalled();
+});
+
+it("preserves a verified live owner beyond the unverifiable lease bound", async () => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  record.createdAt = 0;
+  writeFileSync(owner, JSON.stringify(record));
   await expectLiveOwnerPreserved(lock);
-  expect(kill).not.toHaveBeenCalled();
 });
 
 it("recovers a dead PID in the verified namespace", async () => {

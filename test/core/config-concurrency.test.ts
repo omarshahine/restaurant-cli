@@ -132,8 +132,13 @@ it("waits for an expired live owner instead of stealing its lock", async () => {
   vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-live-")));
   try {
     const lock = `${configPath()}.lock`;
+    let metadata: Record<string, unknown> = {};
+    await updateConfig(config => {
+      metadata = JSON.parse(readFileSync(join(lock, readdirSync(lock)[0]!), "utf8"));
+      return config;
+    });
     mkdirSync(lock, { recursive: true });
-    writeFileSync(join(lock, "owner-live.json"), JSON.stringify({ pid: process.pid, createdAt: 0 }));
+    writeFileSync(join(lock, "owner-live.json"), JSON.stringify({ ...metadata, createdAt: 0 }));
     let released = false;
     const release = new Promise<void>(resolve => setTimeout(() => {
       renameSync(lock, `${lock}.retired`);

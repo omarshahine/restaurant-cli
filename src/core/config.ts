@@ -72,6 +72,7 @@ export function saveConfig(config: AppConfig): void {
 
 const PROCESS_IDENTITY_PATTERN = /^linux:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d+$/;
 const PID_NAMESPACE_PATTERN = /^linux:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:pid:\[\d+\]$/;
+const MAX_UNVERIFIABLE_OWNER_AGE_MS = 5 * 60_000;
 
 /** Namespace inode numbers are meaningful only within the same kernel boot. */
 function pidNamespace(): string | null {
@@ -175,20 +176,30 @@ function recoverConfigLock(lock: string): void {
     if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid < 1) {
       stale = Date.now() - createdAt > 30_000;
     } else {
+      const currentNamespace = typeof record.pidNamespace === "string" ? pidNamespace() : null;
       const sameNamespace = typeof record.pidNamespace === "string"
-        && record.pidNamespace === pidNamespace();
+        && record.pidNamespace === currentNamespace;
       // A foreign (or unknown) namespace makes both kill(pid, 0) and start
       // ticks refer to a different process. Neither can prove this owner died.
-      if ((process.platform === "linux" || record.pidNamespace !== undefined) && !sameNamespace) return;
-      try {
+      if ((process.platform === "linux" || record.pidNamespace !== undefined) && !sameNamespace) {
+        const previousBoot = typeof record.pidNamespace === "string"
+          && PID_NAMESPACE_PATTERN.test(record.pidNamespace) && currentNamespace !== null
+          && record.pidNamespace.split(":")[1] !== currentNamespace.split(":")[1];
+        // Unverifiable records have a bounded lease rather than blocking setup
+        // forever. The ownership check before saving fences a reclaimed owner.
+        stale = previousBoot || Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
+      } else try {
         process.kill(record.pid, 0);
         if (sameNamespace && typeof record.processIdentity === "string" && PROCESS_IDENTITY_PATTERN.test(record.processIdentity)) {
           const currentIdentity = processIdentity(record.pid);
-          stale = currentIdentity !== undefined && currentIdentity !== record.processIdentity;
-        }
+          stale = currentIdentity !== undefined ? currentIdentity !== record.processIdentity
+            : Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
+        } else if (sameNamespace) stale = Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ESRCH") stale = true;
-        else if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+        else if ((error as NodeJS.ErrnoException).code === "EPERM") {
+          if (sameNamespace) stale = Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
+        } else throw error;
       }
     }
   } catch (error) {
