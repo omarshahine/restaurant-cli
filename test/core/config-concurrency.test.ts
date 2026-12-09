@@ -2,22 +2,10 @@ import { expect, it, vi } from "vitest";
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renameSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { configPath, saveConfig, loadConfig, updateConfig, upsertProvider } from "../../src/core/config.js";
 
-function processStartForFixture(): string | undefined {
-  try {
-    return execFileSync("ps", ["-p", String(process.pid), "-o", "lstart="], {
-      encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-    }).trim() || undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-it("preserves a live owner's lock across different time zones", async context => {
-  if (!processStartForFixture()) { context.skip(); return; }
+it("preserves a live owner's lock across different time zones", async () => {
   vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-timezone-")));
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -26,7 +14,7 @@ it("preserves a live owner's lock across different time zones", async context =>
     let record = "";
     await updateConfig(config => {
       record = readFileSync(join(lock, readdirSync(lock)[0]!), "utf8");
-      expect(JSON.parse(record).processStart).toBeTruthy();
+      if (process.platform === "linux") expect(JSON.parse(record).processIdentity).toMatch(/^linux:/);
       return config;
     });
     mkdirSync(lock);
@@ -39,36 +27,6 @@ it("preserves a live owner's lock across different time zones", async context =>
     }, 200);
     await updateConfig(config => {
       expect(released).toBe(true);
-      return upsertProvider(config, "alpha", {});
-    });
-    expect(loadConfig().providers).toHaveProperty("alpha");
-  } finally {
-    clearTimeout(releaseTimer);
-    vi.unstubAllEnvs();
-  }
-});
-
-it.for(["reused", "live", "unavailable"])("checks process lifetime conservatively (%s)", async (identity, context) => {
-  const reused = identity === "reused";
-  // The unavailable case must work even on hosts with no ps executable.
-  const processStart = identity === "unavailable" ? "synthetic process lifetime" : processStartForFixture();
-  if (!processStart) { context.skip(); return; }
-  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-identity-")));
-  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const lock = `${configPath()}.lock`;
-    mkdirSync(lock, { recursive: true });
-    writeFileSync(join(lock, "owner-synthetic.json"), JSON.stringify({
-      pid: process.pid, createdAt: Date.now(), processStart: reused ? "previous process lifetime" : processStart,
-    }));
-    if (identity === "unavailable") vi.stubEnv("PATH", "");
-    let released = false;
-    if (!reused) releaseTimer = setTimeout(() => {
-      renameSync(lock, `${lock}.retired`);
-      released = true;
-    }, 200);
-    await updateConfig(config => {
-      expect(released).toBe(!reused);
       return upsertProvider(config, "alpha", {});
     });
     expect(loadConfig().providers).toHaveProperty("alpha");

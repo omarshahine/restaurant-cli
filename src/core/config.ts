@@ -1,6 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, rmdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { setTimeout } from "node:timers/promises";
 import { atomicWrite } from "./atomic-file.js";
 import { homedir } from "node:os";
@@ -71,15 +70,23 @@ export function saveConfig(config: AppConfig): void {
   atomicWrite(configPath(), YAML.stringify(config));
 }
 
-/** Best-effort owner lifetime identity on systems with POSIX ps. */
-function processStartIdentity(pid: number): string | undefined {
+const PROCESS_IDENTITY_PATTERN = /^linux:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d+$/;
+
+/** Linux start ticks and boot ID stay stable across clock and timezone changes. */
+function processIdentity(pid: number): string | undefined {
+  if (process.platform !== "linux") return undefined;
   try {
-    return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
-      encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
-    }).trim() || undefined;
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // The parenthesized command may itself contain spaces or parentheses.
+    // Field 22 is starttime, relative to boot, not a wall-clock timestamp.
+    const endOfCommand = stat.lastIndexOf(")");
+    if (endOfCommand < 0) return undefined;
+    const ticks = stat.slice(endOfCommand + 1).trim().split(/\s+/)[19];
+    const identity = `linux:${bootId}:${ticks}`;
+    return PROCESS_IDENTITY_PATTERN.test(identity) ? identity : undefined;
   } catch {
-    // Missing tools or inaccessible process metadata must never evict a live owner.
+    // Unsupported or inaccessible metadata must never evict a live owner.
     return undefined;
   }
 }
@@ -91,7 +98,7 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   const candidate = `${lock}.${randomUUID()}`;
   const owner = `owner-${randomUUID()}.json`;
   mkdirSync(candidate, { mode: 0o700 });
-  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, createdAt: Date.now(), processStart: processStartIdentity(process.pid) }), { mode: 0o600 });
+  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, createdAt: Date.now(), processIdentity: processIdentity(process.pid) }), { mode: 0o600 });
   const deadline = Date.now() + 10_000;
   let acquired = false;
   try {
@@ -146,7 +153,7 @@ function recoverConfigLock(lock: string): void {
   const owner = join(lock, entries[0]!);
   let stale = false;
   try {
-    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; createdAt?: unknown; processStart?: unknown };
+    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; createdAt?: unknown; processIdentity?: unknown };
     // Allow small clock adjustments, but do not trust corrupt future dates.
     const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
       && record.createdAt <= Date.now() + 5_000
@@ -156,9 +163,9 @@ function recoverConfigLock(lock: string): void {
     } else {
       try {
         process.kill(record.pid, 0);
-        if (typeof record.processStart === "string" && record.processStart.trim()) {
-          const currentStart = processStartIdentity(record.pid);
-          stale = currentStart !== undefined && currentStart !== record.processStart;
+        if (typeof record.processIdentity === "string" && PROCESS_IDENTITY_PATTERN.test(record.processIdentity)) {
+          const currentIdentity = processIdentity(record.pid);
+          stale = currentIdentity !== undefined && currentIdentity !== record.processIdentity;
         }
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ESRCH") stale = true;
