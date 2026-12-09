@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const state = vi.hoisted(() => ({ ticks: "100", unavailable: false, malformed: false, procReads: 0 }));
+const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0 }));
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn(() => "original wall-clock start") }));
 vi.mock("node:fs", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs")>();
@@ -18,6 +18,12 @@ vi.mock("node:fs", async importOriginal => {
       return state.malformed ? "incomplete" : `${process.pid} (synthetic ) worker) S ${Array(18).fill("0").join(" ")} ${state.ticks} 0`;
     }
     return fs.readFileSync(...args);
+  }, readlinkSync: (...args: Parameters<typeof fs.readlinkSync>) => {
+    if (String(args[0]) === "/proc/self/ns/pid") {
+      if (state.namespaceUnavailable) throw Object.assign(new Error("unavailable"), { code: "EACCES" });
+      return state.namespace;
+    }
+    return fs.readlinkSync(...args);
   } };
 });
 import { configPath, loadConfig, updateConfig, upsertProvider } from "../../src/core/config.js";
@@ -27,7 +33,8 @@ afterEach(() => {
   Object.defineProperty(process, "platform", platform);
   vi.unstubAllEnvs();
   vi.mocked(execFileSync).mockReset().mockReturnValue("original wall-clock start");
-  Object.assign(state, { ticks: "100", unavailable: false, malformed: false, procReads: 0 });
+  vi.restoreAllMocks();
+  Object.assign(state, { ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0 });
 });
 
 function setup(os: string): void {
@@ -81,6 +88,7 @@ it("recovers a reused Linux PID using start ticks", async () => {
   const lock = await restoreLiveLock();
   const record = JSON.parse(readFileSync(join(lock, "owner-synthetic.json"), "utf8"));
   expect(record.processIdentity).toBe("linux:11111111-1111-4111-8111-111111111111:100");
+  expect(record.pidNamespace).toBe("linux:11111111-1111-4111-8111-111111111111:pid:[111]");
   state.ticks = "200";
   await updateConfig(config => upsertProvider(config, "alpha", {}));
   expect(loadConfig().providers).toHaveProperty("alpha");
@@ -102,4 +110,55 @@ it("preserves a legacy wall-clock identity instead of comparing it to start tick
   }));
   vi.mocked(execFileSync).mockReturnValue("start after wall-clock adjustment");
   await expectLiveOwnerPreserved(lock);
+});
+
+it.each([true, false])("preserves a different namespace's lock (local PID exists: %s)", async localPidExists => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  record.pidNamespace = "linux:11111111-1111-4111-8111-111111111111:pid:[111]";
+  writeFileSync(owner, JSON.stringify(record));
+  state.namespace = "pid:[222]";
+  state.ticks = "200";
+  const kill = vi.spyOn(process, "kill");
+  if (!localPidExists) kill.mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
+  await expectLiveOwnerPreserved(lock);
+  expect(kill).not.toHaveBeenCalled();
+});
+
+it.each(["unavailable now", "unavailable at acquisition", "legacy"])("preserves an owner without a verified PID namespace (%s)", async metadata => {
+  setup("linux");
+  state.namespaceUnavailable = metadata === "unavailable at acquisition";
+  const lock = await restoreLiveLock();
+  if (metadata === "legacy") {
+    const owner = join(lock, "owner-synthetic.json");
+    const record = JSON.parse(readFileSync(owner, "utf8"));
+    delete record.pidNamespace;
+    writeFileSync(owner, JSON.stringify(record));
+  } else state.namespaceUnavailable = true;
+  state.ticks = "200";
+  const kill = vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
+  await expectLiveOwnerPreserved(lock);
+  expect(kill).not.toHaveBeenCalled();
+});
+
+it("preserves a lock from a different boot with the same namespace inode", async () => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  record.pidNamespace = "linux:22222222-2222-4222-8222-222222222222:pid:[111]";
+  writeFileSync(owner, JSON.stringify(record));
+  const kill = vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
+  await expectLiveOwnerPreserved(lock);
+  expect(kill).not.toHaveBeenCalled();
+});
+
+it("recovers a dead PID in the verified namespace", async () => {
+  setup("linux");
+  await restoreLiveLock();
+  vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
+  await updateConfig(config => upsertProvider(config, "alpha", {}));
+  expect(loadConfig().providers).toHaveProperty("alpha");
 });

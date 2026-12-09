@@ -3,9 +3,22 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renam
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+const state = vi.hoisted(() => ({ restrictedProc: false }));
+vi.mock("node:fs", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs, readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
+    if (state.restrictedProc && String(args[0]) === "/proc/sys/kernel/random/boot_id") {
+      throw Object.assign(new Error("unavailable"), { code: "EACCES" });
+    }
+    return fs.readFileSync(...args);
+  } };
+});
 import { configPath, saveConfig, loadConfig, updateConfig, upsertProvider } from "../../src/core/config.js";
 
-it("preserves a live owner's lock across different time zones", async () => {
+it.each([false, true])("preserves a live owner's lock across different time zones (restricted proc: %s)", async restrictedProc => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  state.restrictedProc = restrictedProc;
+  if (restrictedProc) Object.defineProperty(process, "platform", { ...platform, value: "linux" });
   vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-timezone-")));
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -14,7 +27,6 @@ it("preserves a live owner's lock across different time zones", async () => {
     let record = "";
     await updateConfig(config => {
       record = readFileSync(join(lock, readdirSync(lock)[0]!), "utf8");
-      if (process.platform === "linux") expect(JSON.parse(record).processIdentity).toMatch(/^linux:/);
       return config;
     });
     mkdirSync(lock);
@@ -31,6 +43,8 @@ it("preserves a live owner's lock across different time zones", async () => {
     });
     expect(loadConfig().providers).toHaveProperty("alpha");
   } finally {
+    Object.defineProperty(process, "platform", platform);
+    state.restrictedProc = false;
     clearTimeout(releaseTimer);
     vi.unstubAllEnvs();
   }
@@ -97,9 +111,15 @@ it.each([true, false])("recovers an expired lock with a dead PID (timestamp: %s)
   vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-expired-")));
   try {
     const lock = `${configPath()}.lock`;
+    let metadata: Record<string, unknown> = {};
+    await updateConfig(config => {
+      metadata = JSON.parse(readFileSync(join(lock, readdirSync(lock)[0]!), "utf8"));
+      return config;
+    });
+    delete metadata.createdAt;
     mkdirSync(lock, { recursive: true });
     const owner = join(lock, "owner-synthetic.json");
-    writeFileSync(owner, JSON.stringify({ pid: process.pid, ...(timestamp ? { createdAt: 0 } : {}) }));
+    writeFileSync(owner, JSON.stringify({ ...metadata, ...(timestamp ? { createdAt: 0 } : {}) }));
     if (!timestamp) utimesSync(owner, new Date(0), new Date(0));
     const kill = vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
     try { await updateConfig(config => upsertProvider(config, "alpha", {})); }
