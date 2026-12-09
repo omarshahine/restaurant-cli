@@ -76,7 +76,7 @@ function processStartIdentity(pid: number): string | undefined {
   try {
     return execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
       encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
-      env: { ...process.env, LC_ALL: "C" },
+      env: { ...process.env, LC_ALL: "C", TZ: "UTC" },
     }).trim() || undefined;
   } catch {
     // Missing tools or inaccessible process metadata must never evict a live owner.
