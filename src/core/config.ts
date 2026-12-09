@@ -1,8 +1,8 @@
-import { existsSync, mkdirSync, readFileSync, rmdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, rmdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { atomicWrite } from "./atomic-file.js";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { dirname, join } from "node:path";
 import YAML from "yaml";
 import { ConfigError } from "./errors.js";
@@ -70,6 +70,42 @@ export function saveConfig(config: AppConfig): void {
   atomicWrite(configPath(), YAML.stringify(config));
 }
 
+const PROCESS_IDENTITY_PATTERN = /^linux:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:\d+$/;
+const PID_NAMESPACE_PATTERN = /^linux:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}:pid:\[\d+\]$/;
+const MAX_UNVERIFIABLE_OWNER_AGE_MS = 5 * 60_000;
+
+/** Namespace inode numbers are meaningful only within the same kernel boot. */
+function pidNamespace(): string | null {
+  if (process.platform !== "linux") return null;
+  try {
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const namespace = readlinkSync("/proc/self/ns/pid");
+    const scope = `linux:${bootId}:${namespace}`;
+    return PID_NAMESPACE_PATTERN.test(scope) ? scope : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Linux start ticks and boot ID stay stable across clock and timezone changes. */
+function processIdentity(pid: number): string | undefined {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    // The parenthesized command may itself contain spaces or parentheses.
+    // Field 22 is starttime, relative to boot, not a wall-clock timestamp.
+    const endOfCommand = stat.lastIndexOf(")");
+    if (endOfCommand < 0) return undefined;
+    const ticks = stat.slice(endOfCommand + 1).trim().split(/\s+/)[19];
+    const identity = `linux:${bootId}:${ticks}`;
+    return PROCESS_IDENTITY_PATTERN.test(identity) ? identity : undefined;
+  } catch {
+    // Unsupported or inaccessible metadata must never evict a live owner.
+    return undefined;
+  }
+}
+
 /** Serialize setup's entire read/merge/write transaction across CLI processes. */
 export async function updateConfig(update: (config: AppConfig) => AppConfig): Promise<void> {
   const lock = `${configPath()}.lock`;
@@ -77,7 +113,7 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   const candidate = `${lock}.${randomUUID()}`;
   const owner = `owner-${randomUUID()}.json`;
   mkdirSync(candidate, { mode: 0o700 });
-  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, createdAt: Date.now() }), { mode: 0o600 });
+  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, hostname: hostname(), createdAt: Date.now(), processIdentity: processIdentity(process.pid), pidNamespace: process.platform === "linux" ? pidNamespace() : undefined }), { mode: 0o600 });
   const deadline = Date.now() + 10_000;
   let acquired = false;
   try {
@@ -122,8 +158,7 @@ function ownsConfigLock(lock: string, owner: string): boolean {
 
 function recoverConfigLock(lock: string): void {
   const entries = readdirSync(lock);
-  // Age alone cannot distinguish PID reuse from a suspended live owner.
-  // Recover confirmed dead owners immediately; age is only a fallback
+  // Recover confirmed dead or replaced owners immediately; age is only a fallback
   // for missing or invalid ownership records.
   if (entries.length === 0) {
     if (Date.now() - statSync(lock).mtimeMs > 30_000) rmdirSync(lock);
@@ -133,7 +168,7 @@ function recoverConfigLock(lock: string): void {
   const owner = join(lock, entries[0]!);
   let stale = false;
   try {
-    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; createdAt?: unknown };
+    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; hostname?: unknown; createdAt?: unknown; processIdentity?: unknown; pidNamespace?: unknown };
     // Allow small clock adjustments, but do not trust corrupt future dates.
     const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
       && record.createdAt <= Date.now() + 5_000
@@ -141,9 +176,30 @@ function recoverConfigLock(lock: string): void {
     if (typeof record.pid !== "number" || !Number.isSafeInteger(record.pid) || record.pid < 1) {
       stale = Date.now() - createdAt > 30_000;
     } else {
-      try { process.kill(record.pid, 0); } catch (error) {
+      const currentNamespace = typeof record.pidNamespace === "string" ? pidNamespace() : null;
+      const sameHost = typeof record.hostname === "string" && record.hostname.length > 0 && record.hostname === hostname();
+      const sameNamespace = sameHost && typeof record.pidNamespace === "string"
+        && record.pidNamespace === currentNamespace;
+      // A foreign (or unknown) namespace makes both kill(pid, 0) and start
+      // ticks refer to a different process. Neither can prove this owner died.
+      if ((process.platform === "linux" || record.pidNamespace !== undefined || (record.hostname !== undefined && !sameHost)) && !sameNamespace) {
+        const previousBoot = sameHost && typeof record.pidNamespace === "string"
+          && PID_NAMESPACE_PATTERN.test(record.pidNamespace) && currentNamespace !== null
+          && record.pidNamespace.split(":")[1] !== currentNamespace.split(":")[1];
+        // Unverifiable records have a bounded lease rather than blocking setup forever.
+        stale = previousBoot || Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
+      } else try {
+        process.kill(record.pid, 0);
+        if (sameNamespace && typeof record.processIdentity === "string" && PROCESS_IDENTITY_PATTERN.test(record.processIdentity)) {
+          const currentIdentity = processIdentity(record.pid);
+          stale = currentIdentity !== undefined ? currentIdentity !== record.processIdentity
+            : Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
+        } else if (sameNamespace) stale = Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
+      } catch (error) {
         if ((error as NodeJS.ErrnoException).code === "ESRCH") stale = true;
-        else if ((error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+        else if ((error as NodeJS.ErrnoException).code === "EPERM") {
+          if (sameNamespace) stale = Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
+        } else throw error;
       }
     }
   } catch (error) {

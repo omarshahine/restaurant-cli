@@ -3,7 +3,52 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renam
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+const state = vi.hoisted(() => ({ restrictedProc: false }));
+vi.mock("node:fs", async importOriginal => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs, readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
+    if (state.restrictedProc && String(args[0]) === "/proc/sys/kernel/random/boot_id") {
+      throw Object.assign(new Error("unavailable"), { code: "EACCES" });
+    }
+    return fs.readFileSync(...args);
+  } };
+});
 import { configPath, saveConfig, loadConfig, updateConfig, upsertProvider } from "../../src/core/config.js";
+
+it.each([false, true])("preserves a live owner's lock across different time zones (restricted proc: %s)", async restrictedProc => {
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  state.restrictedProc = restrictedProc;
+  if (restrictedProc) Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-timezone-")));
+  let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    vi.stubEnv("TZ", "Pacific/Honolulu");
+    const lock = `${configPath()}.lock`;
+    let record = "";
+    await updateConfig(config => {
+      record = readFileSync(join(lock, readdirSync(lock)[0]!), "utf8");
+      return config;
+    });
+    mkdirSync(lock);
+    writeFileSync(join(lock, "owner-synthetic.json"), record);
+    vi.stubEnv("TZ", "Asia/Tokyo");
+    let released = false;
+    releaseTimer = setTimeout(() => {
+      renameSync(lock, `${lock}.retired`);
+      released = true;
+    }, 200);
+    await updateConfig(config => {
+      expect(released).toBe(true);
+      return upsertProvider(config, "alpha", {});
+    });
+    expect(loadConfig().providers).toHaveProperty("alpha");
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    state.restrictedProc = false;
+    clearTimeout(releaseTimer);
+    vi.unstubAllEnvs();
+  }
+});
 
 it("immediately recovers a fresh lock after the owner crashes", async () => {
   const root = mkdtempSync(join(tmpdir(), "restaurant-config-crash-"));
@@ -66,9 +111,15 @@ it.each([true, false])("recovers an expired lock with a dead PID (timestamp: %s)
   vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-expired-")));
   try {
     const lock = `${configPath()}.lock`;
+    let metadata: Record<string, unknown> = {};
+    await updateConfig(config => {
+      metadata = JSON.parse(readFileSync(join(lock, readdirSync(lock)[0]!), "utf8"));
+      return config;
+    });
+    delete metadata.createdAt;
     mkdirSync(lock, { recursive: true });
     const owner = join(lock, "owner-synthetic.json");
-    writeFileSync(owner, JSON.stringify({ pid: process.pid, ...(timestamp ? { createdAt: 0 } : {}) }));
+    writeFileSync(owner, JSON.stringify({ ...metadata, ...(timestamp ? { createdAt: 0 } : {}) }));
     if (!timestamp) utimesSync(owner, new Date(0), new Date(0));
     const kill = vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
     try { await updateConfig(config => upsertProvider(config, "alpha", {})); }
@@ -81,8 +132,13 @@ it("waits for an expired live owner instead of stealing its lock", async () => {
   vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-live-")));
   try {
     const lock = `${configPath()}.lock`;
+    let metadata: Record<string, unknown> = {};
+    await updateConfig(config => {
+      metadata = JSON.parse(readFileSync(join(lock, readdirSync(lock)[0]!), "utf8"));
+      return config;
+    });
     mkdirSync(lock, { recursive: true });
-    writeFileSync(join(lock, "owner-live.json"), JSON.stringify({ pid: process.pid, createdAt: 0 }));
+    writeFileSync(join(lock, "owner-live.json"), JSON.stringify({ ...metadata, createdAt: 0 }));
     let released = false;
     const release = new Promise<void>(resolve => setTimeout(() => {
       renameSync(lock, `${lock}.retired`);
