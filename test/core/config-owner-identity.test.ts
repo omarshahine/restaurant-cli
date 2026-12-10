@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]" }));
+const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]", procNamespace: undefined as string | undefined }));
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn(() => "original wall-clock start") }));
 vi.mock("node:os", async importOriginal => ({
   ...await importOriginal<typeof import("node:os")>(), hostname: () => "synthetic-local-host",
@@ -26,6 +26,7 @@ vi.mock("node:fs", async importOriginal => {
       if (state.namespaceUnavailable) throw Object.assign(new Error("unavailable"), { code: "EACCES" });
       return state.namespace;
     }
+    if (String(args[0]) === "/proc/1/ns/pid") return state.procNamespace ?? state.namespace;
     if (String(args[0]) === "/proc/self/ns/time") return state.timeNamespace;
     return fs.readlinkSync(...args);
   } };
@@ -38,7 +39,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.mocked(execFileSync).mockReset().mockReturnValue("original wall-clock start");
   vi.restoreAllMocks();
-  Object.assign(state, { ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]" });
+  Object.assign(state, { ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]", procNamespace: undefined });
 });
 
 function setup(os: string): void {
@@ -90,7 +91,7 @@ it("preserves a live Linux owner when its wall-clock start representation change
 it("recovers a reused Linux PID using start ticks", async () => {
   setup("linux");
   const lock = await restoreLiveLock();
-  const record = JSON.parse(readFileSync(join(lock, "owner-synthetic.json"), "utf8").replace(/^# /, "").split("\n", 1)[0]!);
+  const record = JSON.parse(readFileSync(join(lock, "owner-synthetic.json"), "utf8"));
   expect(record.processIdentity).toBe("linux:11111111-1111-4111-8111-111111111111:100");
   expect(record.pidNamespace).toBe("linux:11111111-1111-4111-8111-111111111111:pid:[111]");
   expect(record.hostname).toBe("synthetic-local-host");
@@ -121,7 +122,7 @@ it.each([true, false])("preserves a different namespace's lock (local PID exists
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
-  const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
+  const record = JSON.parse(readFileSync(owner, "utf8"));
   record.pidNamespace = "linux:11111111-1111-4111-8111-111111111111:pid:[111]";
   writeFileSync(owner, JSON.stringify(record));
   state.namespace = "pid:[222]";
@@ -138,7 +139,7 @@ it.each(["unavailable now", "unavailable at acquisition", "legacy"])("preserves 
   const lock = await restoreLiveLock();
   if (metadata === "legacy") {
     const owner = join(lock, "owner-synthetic.json");
-    const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
+    const record = JSON.parse(readFileSync(owner, "utf8"));
     delete record.pidNamespace;
     writeFileSync(owner, JSON.stringify(record));
   } else state.namespaceUnavailable = true;
@@ -152,7 +153,7 @@ it.each(["previous boot", "legacy", "missing at acquisition", "unavailable now",
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
-  const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
+  const record = JSON.parse(readFileSync(owner, "utf8"));
   if (metadata === "previous boot") {
     record.pidNamespace = "linux:22222222-2222-4222-8222-222222222222:pid:[111]";
   } else {
@@ -187,7 +188,7 @@ it("preserves a verified live owner beyond the unverifiable lease bound", async 
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
-  const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
+  const record = JSON.parse(readFileSync(owner, "utf8"));
   record.createdAt = 0;
   writeFileSync(owner, JSON.stringify(record));
   await expectLiveOwnerPreserved(lock);
@@ -205,7 +206,7 @@ it.each(["foreign", "unknown"])("preserves a fresh different-boot lock with %s h
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
-  const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
+  const record = JSON.parse(readFileSync(owner, "utf8"));
   record.pidNamespace = "linux:22222222-2222-4222-8222-222222222222:pid:[111]";
   if (host === "foreign") record.hostname = "synthetic-remote-host";
   else delete record.hostname;
@@ -217,7 +218,7 @@ it("recovers a foreign-host lock only after its lease expires", async () => {
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
-  const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
+  const record = JSON.parse(readFileSync(owner, "utf8"));
   record.hostname = "synthetic-remote-host";
   record.createdAt = Date.now() - 5 * 60_000 - 1;
   writeFileSync(owner, JSON.stringify(record));
@@ -244,4 +245,14 @@ it("preserves an owner across different time namespaces", async () => {
   state.timeNamespace = "time:[222]";
   state.ticks = "200";
   await expectLiveOwnerPreserved(lock);
+});
+
+it("preserves a live owner when procfs and caller namespace IDs differ despite equal PIDs", async () => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  state.procNamespace = "pid:[999]";
+  state.ticks = "200";
+  const kill = vi.spyOn(process, "kill");
+  await expectLiveOwnerPreserved(lock);
+  expect(kill).not.toHaveBeenCalled();
 });
