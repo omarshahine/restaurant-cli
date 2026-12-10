@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renam
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-const state = vi.hoisted(() => ({ restrictedProc: false, verifiedView: false, afterOwnerUnlink: undefined as (() => void) | undefined }));
+const state = vi.hoisted(() => ({ restrictedProc: false, afterOwnerUnlink: undefined as (() => void) | undefined }));
 vi.mock("node:fs", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs")>();
   return { ...fs, unlinkSync: (path: Parameters<typeof fs.unlinkSync>[0]) => {
@@ -13,9 +13,6 @@ vi.mock("node:fs", async importOriginal => {
       state.afterOwnerUnlink = undefined;
       callback?.();
     }
-  }, readlinkSync: (...args: Parameters<typeof fs.readlinkSync>) => {
-    if (state.verifiedView && String(args[0]) === "/proc/1/ns/pid") return fs.readlinkSync("/proc/self/ns/pid");
-    return fs.readlinkSync(...args);
   }, readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
     if (state.restrictedProc && String(args[0]) === "/proc/sys/kernel/random/boot_id") {
       throw Object.assign(new Error("unavailable"), { code: "EACCES" });
@@ -138,8 +135,8 @@ it.each([true, false])("recovers an expired lock with a dead PID (timestamp: %s)
   } finally { vi.unstubAllEnvs(); }
 });
 
-it("waits for an expired live owner with verified identity instead of stealing its lock", async () => {
-  state.verifiedView = true;
+it("waits for an expired live owner with real non-root identity instead of stealing its lock", async () => {
+  expect(process.getuid?.()).not.toBe(0);
   vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-live-")));
   try {
     const lock = `${configPath()}.lock`;
@@ -148,6 +145,7 @@ it("waits for an expired live owner with verified identity instead of stealing i
       metadata = JSON.parse(readFileSync(join(lock, readdirSync(lock)[0]!), "utf8"));
       return config;
     });
+    if (process.platform === "linux" && process.getuid?.() !== 0) expect(metadata.processIdentity).toMatch(/^linux:/);
     mkdirSync(lock, { recursive: true });
     writeFileSync(join(lock, "owner-live.json"), JSON.stringify({ ...metadata, createdAt: 0 }));
     let released = false;
@@ -161,7 +159,7 @@ it("waits for an expired live owner with verified identity instead of stealing i
       return upsertProvider(config, "alpha", {});
     })]);
     expect(loadConfig().providers).toHaveProperty("alpha");
-  } finally { state.verifiedView = false; vi.unstubAllEnvs(); }
+  } finally { vi.unstubAllEnvs(); }
 });
 
 it("refuses a stale write and leaves a replacement owner intact", async () => {

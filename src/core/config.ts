@@ -99,8 +99,10 @@ function timeNamespace(): string | null {
 function processIdentity(pid: number): string | undefined {
   if (process.platform !== "linux") return undefined;
   try {
-    if (Number(readFileSync("/proc/self/stat", "utf8").split(" ", 1)[0]) !== process.pid ||
-        readlinkSync("/proc/1/ns/pid") !== readlinkSync("/proc/self/ns/pid")) return undefined;
+    if (Number(readFileSync("/proc/self/stat", "utf8").split(" ", 1)[0]) !== process.pid) return undefined;
+    try {
+      if (readlinkSync(`/proc/${pid}/ns/pid`) !== readlinkSync("/proc/self/ns/pid")) return undefined;
+    } catch { /* Unavailable namespace metadata must not discard start ticks. */ }
     const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     // The parenthesized command may itself contain spaces or parentheses.
@@ -205,11 +207,11 @@ function recoverConfigLock(lock: string): void {
       } else try {
         process.kill(record.pid, 0);
         if (sameNamespace && typeof record.processIdentity === "string" && PROCESS_IDENTITY_PATTERN.test(record.processIdentity)) {
-          // Older writers cannot be fenced after a lease-based takeover. A live
-          // legacy PID stays protected when its time namespace is unknown.
-          if (record.timeNamespace === undefined) return;
-          const currentIdentity = typeof record.timeNamespace === "string" && record.timeNamespace === timeNamespace()
-            ? processIdentity(record.pid) : undefined;
+          const currentTimeNamespace = timeNamespace();
+          // Only a known mismatch weakens the start-tick comparison from main.
+          const differentTimeNamespace = typeof record.timeNamespace === "string"
+            && currentTimeNamespace !== null && record.timeNamespace !== currentTimeNamespace;
+          const currentIdentity = differentTimeNamespace ? undefined : processIdentity(record.pid);
           stale = currentIdentity !== undefined ? currentIdentity !== record.processIdentity
             : Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
         } else if (sameNamespace) stale = Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;

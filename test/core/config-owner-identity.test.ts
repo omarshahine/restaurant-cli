@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]", procNamespace: undefined as string | undefined, procNamespaceDenied: false }));
+const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]" as string | null, procNamespace: undefined as string | undefined, procNamespaceDenied: false }));
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn(() => "original wall-clock start") }));
 vi.mock("node:os", async importOriginal => ({
   ...await importOriginal<typeof import("node:os")>(), hostname: () => "synthetic-local-host",
@@ -26,11 +26,14 @@ vi.mock("node:fs", async importOriginal => {
       if (state.namespaceUnavailable) throw Object.assign(new Error("unavailable"), { code: "EACCES" });
       return state.namespace;
     }
-    if (String(args[0]) === "/proc/1/ns/pid") {
+    if (String(args[0]) === "/proc/1/ns/pid" || String(args[0]) === `/proc/${process.pid}/ns/pid`) {
       if (state.procNamespaceDenied) throw Object.assign(new Error("denied"), { code: "EACCES" });
       return state.procNamespace ?? state.namespace;
     }
-    if (String(args[0]) === "/proc/self/ns/time") return state.timeNamespace;
+    if (String(args[0]) === "/proc/self/ns/time") {
+      if (state.timeNamespace === null) throw Object.assign(new Error("unsupported"), { code: "ENOENT" });
+      return state.timeNamespace;
+    }
     return fs.readlinkSync(...args);
   } };
 });
@@ -268,7 +271,6 @@ it("preserves an aged live previous-release owner without time namespace metadat
   delete record.timeNamespace;
   record.createdAt = 0;
   writeFileSync(owner, JSON.stringify(record));
-  state.ticks = "200";
   await expectLiveOwnerPreserved(lock);
 });
 
@@ -279,4 +281,33 @@ it("recovers a dead owner when PID 1 namespace metadata is denied", async () => 
   vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
   await updateConfig(config => upsertProvider(config, "alpha", {}));
   expect(loadConfig().providers).toHaveProperty("alpha");
+});
+
+it("preserves an aged live owner when owner namespace metadata is denied", async () => {
+  setup("linux");
+  state.procNamespaceDenied = true;
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  record.createdAt = 0;
+  writeFileSync(owner, JSON.stringify(record));
+  await expectLiveOwnerPreserved(lock);
+});
+
+it.each([false, true])("retains start ticks without time namespace support (legacy: %s)", async legacy => {
+  setup("linux");
+  state.timeNamespace = null;
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  if (legacy) delete record.timeNamespace;
+  record.createdAt = 0;
+  writeFileSync(owner, JSON.stringify(record));
+  if (legacy) {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now += 1000);
+    state.ticks = "200";
+    await updateConfig(config => upsertProvider(config, "alpha", {}));
+    expect(loadConfig().providers).toHaveProperty("alpha");
+  } else await expectLiveOwnerPreserved(lock);
 });
