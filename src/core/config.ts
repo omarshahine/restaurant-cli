@@ -208,9 +208,8 @@ function recoverConfigLock(lock: string): void {
         process.kill(record.pid, 0);
         if (sameNamespace && typeof record.processIdentity === "string" && PROCESS_IDENTITY_PATTERN.test(record.processIdentity)) {
           const currentTimeNamespace = timeNamespace();
-          // Only a known mismatch weakens the start-tick comparison from main.
-          const differentTimeNamespace = typeof record.timeNamespace === "string"
-            && currentTimeNamespace !== null && record.timeNamespace !== currentTimeNamespace;
+          // One-sided metadata is unverifiable; two absent values retain legacy behavior.
+          const differentTimeNamespace = (record.timeNamespace ?? null) !== currentTimeNamespace;
           const currentIdentity = differentTimeNamespace ? undefined : processIdentity(record.pid);
           stale = currentIdentity !== undefined ? currentIdentity !== record.processIdentity
             : Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;

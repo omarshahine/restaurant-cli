@@ -135,7 +135,7 @@ it.each([true, false])("recovers an expired lock with a dead PID (timestamp: %s)
   } finally { vi.unstubAllEnvs(); }
 });
 
-it("waits for an expired live owner with real non-root identity instead of stealing its lock", async () => {
+it.skipIf(process.getuid?.() === 0)("waits for an expired live owner with real non-root identity instead of stealing its lock", async () => {
   expect(process.getuid?.()).not.toBe(0);
   vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-live-")));
   try {

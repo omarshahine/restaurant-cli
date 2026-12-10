@@ -263,8 +263,9 @@ it("preserves a live owner when procfs and caller namespace IDs differ despite e
   expect(kill).toHaveBeenCalled();
 });
 
-it("preserves an aged live previous-release owner without time namespace metadata", async () => {
+it("preserves an aged live previous-release owner without time namespace support", async () => {
   setup("linux");
+  state.timeNamespace = null;
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
   const record = JSON.parse(readFileSync(owner, "utf8"));
@@ -310,4 +311,22 @@ it.each([false, true])("retains start ticks without time namespace support (lega
     await updateConfig(config => upsertProvider(config, "alpha", {}));
     expect(loadConfig().providers).toHaveProperty("alpha");
   } else await expectLiveOwnerPreserved(lock);
+});
+
+it.each([true, false])("uses the lease when only one side knows its time namespace (reader unknown: %s)", async readerUnknown => {
+  setup("linux");
+  state.timeNamespace = readerUnknown ? "time:[111]" : null;
+  const lock = await restoreLiveLock();
+  state.timeNamespace = readerUnknown ? null : "time:[111]";
+  state.ticks = "200";
+  await expectLiveOwnerPreserved(lock);
+  const owner = join(lock, "owner-synthetic.json");
+  // Recreate the same unverifiable owner with an expired lease.
+  const retired = `${lock}.retired`;
+  const record = JSON.parse(readFileSync(join(retired, "owner-synthetic.json"), "utf8"));
+  record.createdAt = 0;
+  mkdirSync(lock);
+  writeFileSync(owner, JSON.stringify(record));
+  await updateConfig(config => upsertProvider(config, "beta", {}));
+  expect(loadConfig().providers).toHaveProperty("beta");
 });
