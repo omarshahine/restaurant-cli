@@ -11,6 +11,10 @@ vi.mock("node:fs", async importOriginal => {
     state.beforeWrite = undefined;
     callback?.();
     return fs.writeFileSync(...args);
+  }, readlinkSync: (...args: Parameters<typeof fs.readlinkSync>) => {
+    // These crash tests assume a matching procfs view; CI may hide PID 1 metadata.
+    if (String(args[0]) === "/proc/1/ns/pid") return fs.readlinkSync("/proc/self/ns/pid");
+    return fs.readlinkSync(...args);
   }, readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
     if (state.restrictedProc && String(args[0]) === "/proc/sys/kernel/random/boot_id") {
       throw Object.assign(new Error("unavailable"), { code: "EACCES" });
@@ -57,7 +61,12 @@ it.each([false, true])("preserves a live owner's lock across different time zone
 
 it("immediately recovers a fresh lock after the owner crashes", async () => {
   const root = mkdtempSync(join(tmpdir(), "restaurant-config-crash-"));
-  const code = `import { updateConfig } from './src/core/config.ts';
+  const code = `import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    const readlink = fs.readlinkSync;
+    fs.readlinkSync = (...args) => readlink(args[0] === '/proc/1/ns/pid' ? '/proc/self/ns/pid' : args[0], args[1]);
+    syncBuiltinESMExports();
+    const { updateConfig } = await import('./src/core/config.ts');
     await updateConfig(() => { process.exit(17); });`;
   await new Promise<void>((resolve, reject) => {
     const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { env: { ...process.env, XDG_CONFIG_HOME: root }, stdio: "ignore" });
@@ -222,6 +231,8 @@ it.each(["before write", "after write", "after rename"])("recovers a publication
   const root = mkdtempSync(join(tmpdir(), "restaurant-config-publish-crash-"));
   const code = `import fs from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
+    const readlink = fs.readlinkSync;
+    fs.readlinkSync = (...args) => readlink(args[0] === '/proc/1/ns/pid' ? '/proc/self/ns/pid' : args[0], args[1]);
     const write = fs.writeFileSync;
     const rename = fs.renameSync;
     fs.renameSync = (...args) => {
