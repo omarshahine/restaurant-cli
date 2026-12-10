@@ -90,7 +90,7 @@ it("preserves a live Linux owner when its wall-clock start representation change
 it("recovers a reused Linux PID using start ticks", async () => {
   setup("linux");
   const lock = await restoreLiveLock();
-  const record = JSON.parse(readFileSync(join(lock, "owner-synthetic.json"), "utf8"));
+  const record = JSON.parse(readFileSync(join(lock, "owner-synthetic.json"), "utf8").replace(/^# /, "").split("\n", 1)[0]!);
   expect(record.processIdentity).toBe("linux:11111111-1111-4111-8111-111111111111:100");
   expect(record.pidNamespace).toBe("linux:11111111-1111-4111-8111-111111111111:pid:[111]");
   expect(record.hostname).toBe("synthetic-local-host");
@@ -121,7 +121,7 @@ it.each([true, false])("preserves a different namespace's lock (local PID exists
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
-  const record = JSON.parse(readFileSync(owner, "utf8"));
+  const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
   record.pidNamespace = "linux:11111111-1111-4111-8111-111111111111:pid:[111]";
   writeFileSync(owner, JSON.stringify(record));
   state.namespace = "pid:[222]";
@@ -138,7 +138,7 @@ it.each(["unavailable now", "unavailable at acquisition", "legacy"])("preserves 
   const lock = await restoreLiveLock();
   if (metadata === "legacy") {
     const owner = join(lock, "owner-synthetic.json");
-    const record = JSON.parse(readFileSync(owner, "utf8"));
+    const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
     delete record.pidNamespace;
     writeFileSync(owner, JSON.stringify(record));
   } else state.namespaceUnavailable = true;
@@ -152,7 +152,7 @@ it.each(["previous boot", "legacy", "missing at acquisition", "unavailable now",
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
-  const record = JSON.parse(readFileSync(owner, "utf8"));
+  const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
   if (metadata === "previous boot") {
     record.pidNamespace = "linux:22222222-2222-4222-8222-222222222222:pid:[111]";
   } else {
@@ -187,7 +187,7 @@ it("preserves a verified live owner beyond the unverifiable lease bound", async 
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
-  const record = JSON.parse(readFileSync(owner, "utf8"));
+  const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
   record.createdAt = 0;
   writeFileSync(owner, JSON.stringify(record));
   await expectLiveOwnerPreserved(lock);
@@ -205,7 +205,7 @@ it.each(["foreign", "unknown"])("preserves a fresh different-boot lock with %s h
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
-  const record = JSON.parse(readFileSync(owner, "utf8"));
+  const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
   record.pidNamespace = "linux:22222222-2222-4222-8222-222222222222:pid:[111]";
   if (host === "foreign") record.hostname = "synthetic-remote-host";
   else delete record.hostname;
@@ -217,7 +217,7 @@ it("recovers a foreign-host lock only after its lease expires", async () => {
   setup("linux");
   const lock = await restoreLiveLock();
   const owner = join(lock, "owner-synthetic.json");
-  const record = JSON.parse(readFileSync(owner, "utf8"));
+  const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
   record.hostname = "synthetic-remote-host";
   record.createdAt = Date.now() - 5 * 60_000 - 1;
   writeFileSync(owner, JSON.stringify(record));

@@ -68,7 +68,7 @@ it("immediately recovers a fresh lock after the owner crashes", async () => {
   try {
     const lock = `${configPath()}.lock`;
     const owner = join(lock, readdirSync(lock)[0]!);
-    const record = JSON.parse(readFileSync(owner, "utf8"));
+    const record = JSON.parse(readFileSync(owner, "utf8").replace(/^# /, "").split("\n", 1)[0]!);
     expect(Date.now() - record.createdAt).toBeLessThan(10_000);
     await Promise.all([updateConfig(config => upsertProvider(config, "alpha", {})), updateConfig(config => upsertProvider(config, "beta", {}))]);
     expect(Object.keys(loadConfig().providers).sort()).toEqual(["alpha", "beta"]);
@@ -118,7 +118,7 @@ it.each([true, false])("recovers an expired lock with a dead PID (timestamp: %s)
     const lock = `${configPath()}.lock`;
     let metadata: Record<string, unknown> = {};
     await updateConfig(config => {
-      metadata = JSON.parse(readFileSync(join(lock, readdirSync(lock)[0]!), "utf8"));
+      metadata = JSON.parse(readFileSync(join(lock, readdirSync(lock)[0]!), "utf8").replace(/^# /, "").split("\n", 1)[0]!);
       return config;
     });
     delete metadata.createdAt;
@@ -139,7 +139,7 @@ it("waits for an expired live owner instead of stealing its lock", async () => {
     const lock = `${configPath()}.lock`;
     let metadata: Record<string, unknown> = {};
     await updateConfig(config => {
-      metadata = JSON.parse(readFileSync(join(lock, readdirSync(lock)[0]!), "utf8"));
+      metadata = JSON.parse(readFileSync(join(lock, readdirSync(lock)[0]!), "utf8").replace(/^# /, "").split("\n", 1)[0]!);
       return config;
     });
     mkdirSync(lock, { recursive: true });
@@ -216,4 +216,33 @@ it("fences a suspended writer after its final ownership check", async () => {
     expect(Object.keys(loadConfig().providers)).toEqual(["beta"]);
     expect(readdirSync(`${configPath()}.lock`)).toEqual(["owner-replacement.json"]);
   } finally { state.beforeWrite = undefined; vi.unstubAllEnvs(); }
+});
+
+it.each([false, true])("recovers a publication crash immediately (payload written: %s)", async written => {
+  const root = mkdtempSync(join(tmpdir(), "restaurant-config-publish-crash-"));
+  const code = `import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const write = fs.writeFileSync;
+    fs.writeFileSync = (...args) => {
+      if (typeof args[0] === "number") {
+        if (${written}) write(...args);
+        process.exit(17);
+      }
+      return write(...args);
+    };
+    syncBuiltinESMExports();
+    const { updateConfig } = await import("./src/core/config.ts");
+    await updateConfig(config => config);`;
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", code], { env: { ...process.env, XDG_CONFIG_HOME: root }, stdio: "ignore" });
+    child.on("error", reject);
+    child.on("close", status => status === 17 ? resolve() : reject(new Error(`Unexpected status ${status}`)));
+  });
+  vi.stubEnv("XDG_CONFIG_HOME", root);
+  let now = Date.now();
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now += 1000);
+  try {
+    await updateConfig(config => upsertProvider(config, "alpha", {}));
+    expect(loadConfig().providers).toHaveProperty("alpha");
+  } finally { clock.mockRestore(); vi.unstubAllEnvs(); }
 });

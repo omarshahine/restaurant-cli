@@ -1,4 +1,4 @@
-import { closeSync, ftruncateSync, openSync, existsSync, mkdirSync, readFileSync, readlinkSync, rmdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, constants, openSync, existsSync, mkdirSync, readFileSync, readlinkSync, rmdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { atomicWrite } from "./atomic-file.js";
@@ -122,7 +122,7 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   const candidate = `${lock}.${randomUUID()}`;
   const owner = `owner-${randomUUID()}.json`;
   mkdirSync(candidate, { mode: 0o700 });
-  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, hostname: hostname(), createdAt: Date.now(), processIdentity: processIdentity(process.pid), timeNamespace: timeNamespace(), pidNamespace: process.platform === "linux" ? pidNamespace() : undefined }), { mode: 0o600 });
+  writeFileSync(join(candidate, owner), "# " + JSON.stringify({ pid: process.pid, hostname: hostname(), createdAt: Date.now(), processIdentity: processIdentity(process.pid), timeNamespace: timeNamespace(), pidNamespace: process.platform === "linux" ? pidNamespace() : undefined }) + "\n", { mode: 0o600 });
   const deadline = Date.now() + 10_000;
   let acquired = false;
   try {
@@ -149,9 +149,10 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
     // and publication race on the same pathname: only one can consume it.
     const source = join(lock, owner);
     try {
-      const fd = openSync(source, "r+");
+      // Keep the recovery header intact even if this process exits mid-write.
+      // O_APPEND without O_CREAT cannot resurrect a revoked owner token.
+      const fd = openSync(source, constants.O_WRONLY | constants.O_APPEND);
       try {
-        ftruncateSync(fd, 0);
         writeFileSync(fd, YAML.stringify(updated));
       } finally { closeSync(fd); }
       renameSync(source, configPath());
@@ -194,7 +195,8 @@ function recoverConfigLock(lock: string): void {
   const owner = join(lock, entries[0]!);
   let stale = false;
   try {
-    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; hostname?: unknown; createdAt?: unknown; processIdentity?: unknown; timeNamespace?: unknown; pidNamespace?: unknown };
+    const contents = readFileSync(owner, "utf8");
+    const record = JSON.parse(contents.startsWith("# ") ? contents.slice(2).split("\n", 1)[0]! : contents) as { pid?: unknown; hostname?: unknown; createdAt?: unknown; processIdentity?: unknown; timeNamespace?: unknown; pidNamespace?: unknown };
     // Allow small clock adjustments, but do not trust corrupt future dates.
     const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
       && record.createdAt <= Date.now() + 5_000
