@@ -3,10 +3,15 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renam
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-const state = vi.hoisted(() => ({ restrictedProc: false }));
+const state = vi.hoisted(() => ({ restrictedProc: false, beforeWrite: undefined as (() => void) | undefined }));
 vi.mock("node:fs", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs")>();
-  return { ...fs, readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
+  return { ...fs, writeFileSync: (...args: Parameters<typeof fs.writeFileSync>) => {
+    const callback = state.beforeWrite;
+    state.beforeWrite = undefined;
+    callback?.();
+    return fs.writeFileSync(...args);
+  }, readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
     if (state.restrictedProc && String(args[0]) === "/proc/sys/kernel/random/boot_id") {
       throw Object.assign(new Error("unavailable"), { code: "EACCES" });
     }
@@ -193,4 +198,22 @@ it("recovers an invalid-PID lock with a corrupt future timestamp by file age", a
     await updateConfig(config => upsertProvider(config, "alpha", {}));
     expect(loadConfig().providers).toHaveProperty("alpha");
   } finally { vi.unstubAllEnvs(); }
+});
+
+it("fences a suspended writer after its final ownership check", async () => {
+  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-fence-")));
+  try {
+    await expect(updateConfig(config => {
+      state.beforeWrite = () => {
+        const lock = `${configPath()}.lock`;
+        renameSync(lock, `${lock}.retired`);
+        mkdirSync(lock);
+        writeFileSync(join(lock, "owner-replacement.json"), "{}");
+        saveConfig(upsertProvider(config, "beta", {}));
+      };
+      return upsertProvider(config, "alpha", {});
+    })).rejects.toThrow("ownership was lost");
+    expect(Object.keys(loadConfig().providers)).toEqual(["beta"]);
+    expect(readdirSync(`${configPath()}.lock`)).toEqual(["owner-replacement.json"]);
+  } finally { state.beforeWrite = undefined; vi.unstubAllEnvs(); }
 });

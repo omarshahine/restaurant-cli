@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0 }));
+const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]" }));
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn(() => "original wall-clock start") }));
 vi.mock("node:os", async importOriginal => ({
   ...await importOriginal<typeof import("node:os")>(), hostname: () => "synthetic-local-host",
@@ -18,7 +18,7 @@ vi.mock("node:fs", async importOriginal => {
       if (state.unavailable) throw Object.assign(new Error("unavailable"), { code: "EACCES" });
       if (path === "/proc/sys/kernel/random/boot_id") return "11111111-1111-4111-8111-111111111111\n";
       // stat's command field may contain spaces and closing parentheses.
-      return state.malformed ? "incomplete" : `${process.pid} (synthetic ) worker) S ${Array(18).fill("0").join(" ")} ${state.ticks} 0`;
+      return state.malformed && path !== "/proc/self/stat" ? "incomplete" : `${state.procPid} (synthetic ) worker) S ${Array(18).fill("0").join(" ")} ${state.ticks} 0`;
     }
     return fs.readFileSync(...args);
   }, readlinkSync: (...args: Parameters<typeof fs.readlinkSync>) => {
@@ -26,6 +26,7 @@ vi.mock("node:fs", async importOriginal => {
       if (state.namespaceUnavailable) throw Object.assign(new Error("unavailable"), { code: "EACCES" });
       return state.namespace;
     }
+    if (String(args[0]) === "/proc/self/ns/time") return state.timeNamespace;
     return fs.readlinkSync(...args);
   } };
 });
@@ -37,7 +38,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.mocked(execFileSync).mockReset().mockReturnValue("original wall-clock start");
   vi.restoreAllMocks();
-  Object.assign(state, { ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0 });
+  Object.assign(state, { ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]" });
 });
 
 function setup(os: string): void {
@@ -225,4 +226,22 @@ it("recovers a foreign-host lock only after its lease expires", async () => {
   await updateConfig(config => upsertProvider(config, "alpha", {}));
   expect(loadConfig().providers).toHaveProperty("alpha");
   expect(kill).not.toHaveBeenCalled();
+});
+
+it("preserves an owner when procfs exposes a different PID view", async () => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  state.procPid = process.pid + 1;
+  state.ticks = "200";
+  const kill = vi.spyOn(process, "kill");
+  await expectLiveOwnerPreserved(lock);
+  expect(kill).not.toHaveBeenCalled();
+});
+
+it("preserves an owner across different time namespaces", async () => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  state.timeNamespace = "time:[222]";
+  state.ticks = "200";
+  await expectLiveOwnerPreserved(lock);
 });

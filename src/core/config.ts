@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, readlinkSync, rmdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, ftruncateSync, openSync, existsSync, mkdirSync, readFileSync, readlinkSync, rmdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { atomicWrite } from "./atomic-file.js";
@@ -78,6 +78,7 @@ const MAX_UNVERIFIABLE_OWNER_AGE_MS = 5 * 60_000;
 function pidNamespace(): string | null {
   if (process.platform !== "linux") return null;
   try {
+    if (Number(readFileSync("/proc/self/stat", "utf8").split(" ", 1)[0]) !== process.pid) return null;
     const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     const namespace = readlinkSync("/proc/self/ns/pid");
     const scope = `linux:${bootId}:${namespace}`;
@@ -87,9 +88,17 @@ function pidNamespace(): string | null {
   }
 }
 
+function timeNamespace(): string | undefined {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const namespace = readlinkSync("/proc/self/ns/time");
+    return /^time:\[\d+\]$/.test(namespace) ? namespace : undefined;
+  } catch { return undefined; }
+}
+
 /** Linux start ticks and boot ID stay stable across clock and timezone changes. */
 function processIdentity(pid: number): string | undefined {
-  if (process.platform !== "linux") return undefined;
+  if (!pidNamespace()) return undefined;
   try {
     const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
@@ -113,7 +122,7 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   const candidate = `${lock}.${randomUUID()}`;
   const owner = `owner-${randomUUID()}.json`;
   mkdirSync(candidate, { mode: 0o700 });
-  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, hostname: hostname(), createdAt: Date.now(), processIdentity: processIdentity(process.pid), pidNamespace: process.platform === "linux" ? pidNamespace() : undefined }), { mode: 0o600 });
+  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, hostname: hostname(), createdAt: Date.now(), processIdentity: processIdentity(process.pid), timeNamespace: timeNamespace(), pidNamespace: process.platform === "linux" ? pidNamespace() : undefined }), { mode: 0o600 });
   const deadline = Date.now() + 10_000;
   let acquired = false;
   try {
@@ -136,7 +145,24 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
     }
     const updated = update(loadConfig());
     if (!ownsConfigLock(lock, owner)) throw new ConfigError("Config lock ownership was lost; retry setup.");
-    saveConfig(updated);
+    // The owner file is both the recovery token and the rename source. Recovery
+    // and publication race on the same pathname: only one can consume it.
+    const source = join(lock, owner);
+    try {
+      const fd = openSync(source, "r+");
+      try {
+        ftruncateSync(fd, 0);
+        writeFileSync(fd, YAML.stringify(updated));
+      } finally { closeSync(fd); }
+      renameSync(source, configPath());
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new ConfigError("Config lock ownership was lost; retry setup.");
+      throw error;
+    }
+    // Publication consumed the token. Never remove a populated replacement lock.
+    try { rmdirSync(lock); } catch (error) {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+    }
   } finally {
     const directory = acquired ? lock : candidate;
     if (ownsConfigLock(directory, owner)) {
@@ -168,7 +194,7 @@ function recoverConfigLock(lock: string): void {
   const owner = join(lock, entries[0]!);
   let stale = false;
   try {
-    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; hostname?: unknown; createdAt?: unknown; processIdentity?: unknown; pidNamespace?: unknown };
+    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; hostname?: unknown; createdAt?: unknown; processIdentity?: unknown; timeNamespace?: unknown; pidNamespace?: unknown };
     // Allow small clock adjustments, but do not trust corrupt future dates.
     const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
       && record.createdAt <= Date.now() + 5_000
@@ -190,7 +216,7 @@ function recoverConfigLock(lock: string): void {
         stale = previousBoot || Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
       } else try {
         process.kill(record.pid, 0);
-        if (sameNamespace && typeof record.processIdentity === "string" && PROCESS_IDENTITY_PATTERN.test(record.processIdentity)) {
+        if (sameNamespace && record.timeNamespace !== undefined && record.timeNamespace === timeNamespace() && typeof record.processIdentity === "string" && PROCESS_IDENTITY_PATTERN.test(record.processIdentity)) {
           const currentIdentity = processIdentity(record.pid);
           stale = currentIdentity !== undefined ? currentIdentity !== record.processIdentity
             : Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
