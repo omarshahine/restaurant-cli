@@ -1,4 +1,4 @@
-import { closeSync, openSync, existsSync, mkdirSync, readFileSync, readlinkSync, rmdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readlinkSync, rmdirSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { setTimeout } from "node:timers/promises";
 import { atomicWrite } from "./atomic-file.js";
@@ -78,10 +78,8 @@ const MAX_UNVERIFIABLE_OWNER_AGE_MS = 5 * 60_000;
 function pidNamespace(): string | null {
   if (process.platform !== "linux") return null;
   try {
-    if (Number(readFileSync("/proc/self/stat", "utf8").split(" ", 1)[0]) !== process.pid) return null;
     const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     const namespace = readlinkSync("/proc/self/ns/pid");
-    if (readlinkSync("/proc/1/ns/pid") !== namespace) return null;
     const scope = `linux:${bootId}:${namespace}`;
     return PID_NAMESPACE_PATTERN.test(scope) ? scope : null;
   } catch {
@@ -89,18 +87,20 @@ function pidNamespace(): string | null {
   }
 }
 
-function timeNamespace(): string | undefined {
-  if (process.platform !== "linux") return undefined;
+function timeNamespace(): string | null {
+  if (process.platform !== "linux") return null;
   try {
     const namespace = readlinkSync("/proc/self/ns/time");
-    return /^time:\[\d+\]$/.test(namespace) ? namespace : undefined;
-  } catch { return undefined; }
+    return /^time:\[\d+\]$/.test(namespace) ? namespace : null;
+  } catch { return null; }
 }
 
 /** Linux start ticks and boot ID stay stable across clock and timezone changes. */
 function processIdentity(pid: number): string | undefined {
-  if (!pidNamespace()) return undefined;
+  if (process.platform !== "linux") return undefined;
   try {
+    if (Number(readFileSync("/proc/self/stat", "utf8").split(" ", 1)[0]) !== process.pid ||
+        readlinkSync("/proc/1/ns/pid") !== readlinkSync("/proc/self/ns/pid")) return undefined;
     const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     // The parenthesized command may itself contain spaces or parentheses.
@@ -124,7 +124,6 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   const owner = `owner-${randomUUID()}.json`;
   mkdirSync(candidate, { mode: 0o700 });
   writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, hostname: hostname(), createdAt: Date.now(), processIdentity: processIdentity(process.pid), timeNamespace: timeNamespace(), pidNamespace: process.platform === "linux" ? pidNamespace() : undefined }), { mode: 0o600 });
-  writeFileSync(join(candidate, `${owner}.payload`), "", { mode: 0o600 });
   const deadline = Date.now() + 10_000;
   let acquired = false;
   try {
@@ -147,26 +146,16 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
     }
     const updated = update(loadConfig());
     if (!ownsConfigLock(lock, owner)) throw new ConfigError("Config lock ownership was lost; retry setup.");
-    // Recovery and publication consume the same pre-existing payload pathname.
-    // Keep the JSON owner record intact for crash recovery and older contenders.
-    const source = join(lock, `${owner}.payload`);
-    try {
-      // Opening without O_CREAT cannot resurrect a revoked payload.
-      const fd = openSync(source, "r+");
-      try {
-        writeFileSync(fd, YAML.stringify(updated));
-      } finally { closeSync(fd); }
-      renameSync(source, configPath());
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new ConfigError("Config lock ownership was lost; retry setup.");
-      throw error;
-    }
+    saveConfig(updated);
   } finally {
     const directory = acquired ? lock : candidate;
     if (ownsConfigLock(directory, owner)) {
-      removePayload(join(directory, `${owner}.payload`));
-      unlinkSync(join(directory, owner));
-      rmdirSync(directory);
+      try {
+        unlinkSync(join(directory, owner));
+        rmdirSync(directory);
+      } catch (error) {
+        if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      }
     }
   }
 }
@@ -174,16 +163,10 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
 function ownsConfigLock(lock: string, owner: string): boolean {
   try {
     const entries = readdirSync(lock);
-    return entries.includes(owner) && entries.every(entry => entry === owner || entry === `${owner}.payload`);
+    return entries.length === 1 && entries[0] === owner;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
-  }
-}
-
-function removePayload(path: string): void {
-  try { unlinkSync(path); } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 }
 
@@ -192,12 +175,11 @@ function recoverConfigLock(lock: string): void {
   // Recover confirmed dead or replaced owners immediately; age is only a fallback
   // for missing or invalid ownership records.
   if (entries.length === 0) {
-    rmdirSync(lock);
+    if (Date.now() - statSync(lock).mtimeMs > 30_000) rmdirSync(lock);
     return;
   }
-  const ownerName = entries.find(entry => /^owner-.*\.json$/.test(entry));
-  if (!ownerName || !entries.every(entry => entry === ownerName || entry === `${ownerName}.payload`)) return;
-  const owner = join(lock, ownerName);
+  if (entries.length !== 1 || !/^owner-.*\.json$/.test(entries[0]!)) return;
+  const owner = join(lock, entries[0]!);
   let stale = false;
   try {
     const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; hostname?: unknown; createdAt?: unknown; processIdentity?: unknown; timeNamespace?: unknown; pidNamespace?: unknown };
@@ -222,8 +204,12 @@ function recoverConfigLock(lock: string): void {
         stale = previousBoot || Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
       } else try {
         process.kill(record.pid, 0);
-        if (sameNamespace && record.timeNamespace !== undefined && record.timeNamespace === timeNamespace() && typeof record.processIdentity === "string" && PROCESS_IDENTITY_PATTERN.test(record.processIdentity)) {
-          const currentIdentity = processIdentity(record.pid);
+        if (sameNamespace && typeof record.processIdentity === "string" && PROCESS_IDENTITY_PATTERN.test(record.processIdentity)) {
+          // Older writers cannot be fenced after a lease-based takeover. A live
+          // legacy PID stays protected when its time namespace is unknown.
+          if (record.timeNamespace === undefined) return;
+          const currentIdentity = typeof record.timeNamespace === "string" && record.timeNamespace === timeNamespace()
+            ? processIdentity(record.pid) : undefined;
           stale = currentIdentity !== undefined ? currentIdentity !== record.processIdentity
             : Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
         } else if (sameNamespace) stale = Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
@@ -241,7 +227,6 @@ function recoverConfigLock(lock: string): void {
   if (stale) {
     // Only the contender that removes this unique owner record may remove
     // its directory. Losing contenders retry without touching a new owner.
-    removePayload(join(lock, `${ownerName}.payload`));
     unlinkSync(owner);
     rmdirSync(lock);
   }

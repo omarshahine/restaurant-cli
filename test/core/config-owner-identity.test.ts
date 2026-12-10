@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]", procNamespace: undefined as string | undefined }));
+const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]", procNamespace: undefined as string | undefined, procNamespaceDenied: false }));
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn(() => "original wall-clock start") }));
 vi.mock("node:os", async importOriginal => ({
   ...await importOriginal<typeof import("node:os")>(), hostname: () => "synthetic-local-host",
@@ -26,7 +26,10 @@ vi.mock("node:fs", async importOriginal => {
       if (state.namespaceUnavailable) throw Object.assign(new Error("unavailable"), { code: "EACCES" });
       return state.namespace;
     }
-    if (String(args[0]) === "/proc/1/ns/pid") return state.procNamespace ?? state.namespace;
+    if (String(args[0]) === "/proc/1/ns/pid") {
+      if (state.procNamespaceDenied) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return state.procNamespace ?? state.namespace;
+    }
     if (String(args[0]) === "/proc/self/ns/time") return state.timeNamespace;
     return fs.readlinkSync(...args);
   } };
@@ -39,7 +42,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.mocked(execFileSync).mockReset().mockReturnValue("original wall-clock start");
   vi.restoreAllMocks();
-  Object.assign(state, { ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]", procNamespace: undefined });
+  Object.assign(state, { ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]", procNamespace: undefined, procNamespaceDenied: false });
 });
 
 function setup(os: string): void {
@@ -236,7 +239,7 @@ it("preserves an owner when procfs exposes a different PID view", async () => {
   state.ticks = "200";
   const kill = vi.spyOn(process, "kill");
   await expectLiveOwnerPreserved(lock);
-  expect(kill).not.toHaveBeenCalled();
+  expect(kill).toHaveBeenCalled();
 });
 
 it("preserves an owner across different time namespaces", async () => {
@@ -254,5 +257,26 @@ it("preserves a live owner when procfs and caller namespace IDs differ despite e
   state.ticks = "200";
   const kill = vi.spyOn(process, "kill");
   await expectLiveOwnerPreserved(lock);
-  expect(kill).not.toHaveBeenCalled();
+  expect(kill).toHaveBeenCalled();
+});
+
+it("preserves an aged live previous-release owner without time namespace metadata", async () => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  delete record.timeNamespace;
+  record.createdAt = 0;
+  writeFileSync(owner, JSON.stringify(record));
+  state.ticks = "200";
+  await expectLiveOwnerPreserved(lock);
+});
+
+it("recovers a dead owner when PID 1 namespace metadata is denied", async () => {
+  setup("linux");
+  state.procNamespaceDenied = true;
+  await restoreLiveLock();
+  vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
+  await updateConfig(config => upsertProvider(config, "alpha", {}));
+  expect(loadConfig().providers).toHaveProperty("alpha");
 });
