@@ -87,10 +87,22 @@ function pidNamespace(): string | null {
   }
 }
 
+function timeNamespace(): string | null {
+  if (process.platform !== "linux") return null;
+  try {
+    const namespace = readlinkSync("/proc/self/ns/time");
+    return /^time:\[\d+\]$/.test(namespace) ? namespace : null;
+  } catch { return null; }
+}
+
 /** Linux start ticks and boot ID stay stable across clock and timezone changes. */
 function processIdentity(pid: number): string | undefined {
   if (process.platform !== "linux") return undefined;
   try {
+    if (Number(readFileSync("/proc/self/stat", "utf8").split(" ", 1)[0]) !== process.pid) return undefined;
+    try {
+      if (readlinkSync(`/proc/${pid}/ns/pid`) !== readlinkSync("/proc/self/ns/pid")) return undefined;
+    } catch { /* Unavailable namespace metadata must not discard start ticks. */ }
     const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
     // The parenthesized command may itself contain spaces or parentheses.
@@ -113,7 +125,7 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   const candidate = `${lock}.${randomUUID()}`;
   const owner = `owner-${randomUUID()}.json`;
   mkdirSync(candidate, { mode: 0o700 });
-  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, hostname: hostname(), createdAt: Date.now(), processIdentity: processIdentity(process.pid), pidNamespace: process.platform === "linux" ? pidNamespace() : undefined }), { mode: 0o600 });
+  writeFileSync(join(candidate, owner), JSON.stringify({ pid: process.pid, hostname: hostname(), createdAt: Date.now(), processIdentity: processIdentity(process.pid), timeNamespace: timeNamespace(), pidNamespace: process.platform === "linux" ? pidNamespace() : undefined }), { mode: 0o600 });
   const deadline = Date.now() + 10_000;
   let acquired = false;
   try {
@@ -140,8 +152,12 @@ export async function updateConfig(update: (config: AppConfig) => AppConfig): Pr
   } finally {
     const directory = acquired ? lock : candidate;
     if (ownsConfigLock(directory, owner)) {
-      unlinkSync(join(directory, owner));
-      rmdirSync(directory);
+      try {
+        unlinkSync(join(directory, owner));
+        rmdirSync(directory);
+      } catch (error) {
+        if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      }
     }
   }
 }
@@ -168,7 +184,7 @@ function recoverConfigLock(lock: string): void {
   const owner = join(lock, entries[0]!);
   let stale = false;
   try {
-    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; hostname?: unknown; createdAt?: unknown; processIdentity?: unknown; pidNamespace?: unknown };
+    const record = JSON.parse(readFileSync(owner, "utf8")) as { pid?: unknown; hostname?: unknown; createdAt?: unknown; processIdentity?: unknown; timeNamespace?: unknown; pidNamespace?: unknown };
     // Allow small clock adjustments, but do not trust corrupt future dates.
     const createdAt = typeof record.createdAt === "number" && Number.isFinite(record.createdAt)
       && record.createdAt <= Date.now() + 5_000
@@ -191,7 +207,10 @@ function recoverConfigLock(lock: string): void {
       } else try {
         process.kill(record.pid, 0);
         if (sameNamespace && typeof record.processIdentity === "string" && PROCESS_IDENTITY_PATTERN.test(record.processIdentity)) {
-          const currentIdentity = processIdentity(record.pid);
+          const currentTimeNamespace = timeNamespace();
+          // One-sided metadata is unverifiable; two absent values retain legacy behavior.
+          const differentTimeNamespace = (record.timeNamespace ?? null) !== currentTimeNamespace;
+          const currentIdentity = differentTimeNamespace ? undefined : processIdentity(record.pid);
           stale = currentIdentity !== undefined ? currentIdentity !== record.processIdentity
             : Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;
         } else if (sameNamespace) stale = Date.now() - createdAt > MAX_UNVERIFIABLE_OWNER_AGE_MS;

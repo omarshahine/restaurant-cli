@@ -3,10 +3,17 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, renam
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-const state = vi.hoisted(() => ({ restrictedProc: false }));
+const state = vi.hoisted(() => ({ restrictedProc: false, afterOwnerUnlink: undefined as (() => void) | undefined }));
 vi.mock("node:fs", async importOriginal => {
   const fs = await importOriginal<typeof import("node:fs")>();
-  return { ...fs, readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
+  return { ...fs, unlinkSync: (path: Parameters<typeof fs.unlinkSync>[0]) => {
+    fs.unlinkSync(path);
+    if (String(path).endsWith(".json")) {
+      const callback = state.afterOwnerUnlink;
+      state.afterOwnerUnlink = undefined;
+      callback?.();
+    }
+  }, readFileSync: (...args: Parameters<typeof fs.readFileSync>) => {
     if (state.restrictedProc && String(args[0]) === "/proc/sys/kernel/random/boot_id") {
       throw Object.assign(new Error("unavailable"), { code: "EACCES" });
     }
@@ -128,7 +135,8 @@ it.each([true, false])("recovers an expired lock with a dead PID (timestamp: %s)
   } finally { vi.unstubAllEnvs(); }
 });
 
-it("waits for an expired live owner instead of stealing its lock", async () => {
+it.skipIf(process.getuid?.() === 0)("waits for an expired live owner with real non-root identity instead of stealing its lock", async () => {
+  expect(process.getuid?.()).not.toBe(0);
   vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-live-")));
   try {
     const lock = `${configPath()}.lock`;
@@ -137,6 +145,7 @@ it("waits for an expired live owner instead of stealing its lock", async () => {
       metadata = JSON.parse(readFileSync(join(lock, readdirSync(lock)[0]!), "utf8"));
       return config;
     });
+    if (process.platform === "linux" && process.getuid?.() !== 0) expect(metadata.processIdentity).toMatch(/^linux:/);
     mkdirSync(lock, { recursive: true });
     writeFileSync(join(lock, "owner-live.json"), JSON.stringify({ ...metadata, createdAt: 0 }));
     let released = false;
@@ -192,5 +201,37 @@ it("recovers an invalid-PID lock with a corrupt future timestamp by file age", a
     utimesSync(owner, new Date(0), new Date(0));
     await updateConfig(config => upsertProvider(config, "alpha", {}));
     expect(loadConfig().providers).toHaveProperty("alpha");
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it.each([false, true])("reports a committed update as successful when release races a contender (replacement: %s)", async replacement => {
+  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-release-")));
+  try {
+    await updateConfig(config => {
+      state.afterOwnerUnlink = () => {
+        const lock = `${configPath()}.lock`;
+        renameSync(lock, `${lock}.retired`);
+        if (replacement) {
+          mkdirSync(lock);
+          writeFileSync(join(lock, "owner-successor.json"), "{}");
+        }
+      };
+      return upsertProvider(config, "alpha", {});
+    });
+    expect(loadConfig().providers).toHaveProperty("alpha");
+    if (replacement) expect(readdirSync(`${configPath()}.lock`)).toEqual(["owner-successor.json"]);
+  } finally { state.afterOwnerUnlink = undefined; vi.unstubAllEnvs(); }
+});
+
+it("publishes the single JSON owner entry understood by previous releases", async () => {
+  vi.stubEnv("XDG_CONFIG_HOME", mkdtempSync(join(tmpdir(), "restaurant-config-legacy-reader-")));
+  try {
+    await updateConfig(config => {
+      const lock = `${configPath()}.lock`;
+      const entries = readdirSync(lock);
+      expect(entries).toHaveLength(1);
+      expect(JSON.parse(readFileSync(join(lock, entries[0]!), "utf8")).pid).toBe(process.pid);
+      return config;
+    });
   } finally { vi.unstubAllEnvs(); }
 });

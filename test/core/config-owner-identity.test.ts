@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0 }));
+const state = vi.hoisted(() => ({ ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]" as string | null, procNamespace: undefined as string | undefined, procNamespaceDenied: false }));
 vi.mock("node:child_process", () => ({ execFileSync: vi.fn(() => "original wall-clock start") }));
 vi.mock("node:os", async importOriginal => ({
   ...await importOriginal<typeof import("node:os")>(), hostname: () => "synthetic-local-host",
@@ -18,13 +18,21 @@ vi.mock("node:fs", async importOriginal => {
       if (state.unavailable) throw Object.assign(new Error("unavailable"), { code: "EACCES" });
       if (path === "/proc/sys/kernel/random/boot_id") return "11111111-1111-4111-8111-111111111111\n";
       // stat's command field may contain spaces and closing parentheses.
-      return state.malformed ? "incomplete" : `${process.pid} (synthetic ) worker) S ${Array(18).fill("0").join(" ")} ${state.ticks} 0`;
+      return state.malformed && path !== "/proc/self/stat" ? "incomplete" : `${state.procPid} (synthetic ) worker) S ${Array(18).fill("0").join(" ")} ${state.ticks} 0`;
     }
     return fs.readFileSync(...args);
   }, readlinkSync: (...args: Parameters<typeof fs.readlinkSync>) => {
     if (String(args[0]) === "/proc/self/ns/pid") {
       if (state.namespaceUnavailable) throw Object.assign(new Error("unavailable"), { code: "EACCES" });
       return state.namespace;
+    }
+    if (String(args[0]) === "/proc/1/ns/pid" || String(args[0]) === `/proc/${process.pid}/ns/pid`) {
+      if (state.procNamespaceDenied) throw Object.assign(new Error("denied"), { code: "EACCES" });
+      return state.procNamespace ?? state.namespace;
+    }
+    if (String(args[0]) === "/proc/self/ns/time") {
+      if (state.timeNamespace === null) throw Object.assign(new Error("unsupported"), { code: "ENOENT" });
+      return state.timeNamespace;
     }
     return fs.readlinkSync(...args);
   } };
@@ -37,7 +45,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
   vi.mocked(execFileSync).mockReset().mockReturnValue("original wall-clock start");
   vi.restoreAllMocks();
-  Object.assign(state, { ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0 });
+  Object.assign(state, { ticks: "100", namespace: "pid:[111]", namespaceUnavailable: false, unavailable: false, malformed: false, procReads: 0, procPid: process.pid, timeNamespace: "time:[111]", procNamespace: undefined, procNamespaceDenied: false });
 });
 
 function setup(os: string): void {
@@ -225,4 +233,100 @@ it("recovers a foreign-host lock only after its lease expires", async () => {
   await updateConfig(config => upsertProvider(config, "alpha", {}));
   expect(loadConfig().providers).toHaveProperty("alpha");
   expect(kill).not.toHaveBeenCalled();
+});
+
+it("preserves an owner when procfs exposes a different PID view", async () => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  state.procPid = process.pid + 1;
+  state.ticks = "200";
+  const kill = vi.spyOn(process, "kill");
+  await expectLiveOwnerPreserved(lock);
+  expect(kill).toHaveBeenCalled();
+});
+
+it("preserves an owner across different time namespaces", async () => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  state.timeNamespace = "time:[222]";
+  state.ticks = "200";
+  await expectLiveOwnerPreserved(lock);
+});
+
+it("preserves a live owner when procfs and caller namespace IDs differ despite equal PIDs", async () => {
+  setup("linux");
+  const lock = await restoreLiveLock();
+  state.procNamespace = "pid:[999]";
+  state.ticks = "200";
+  const kill = vi.spyOn(process, "kill");
+  await expectLiveOwnerPreserved(lock);
+  expect(kill).toHaveBeenCalled();
+});
+
+it("preserves an aged live previous-release owner without time namespace support", async () => {
+  setup("linux");
+  state.timeNamespace = null;
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  delete record.timeNamespace;
+  record.createdAt = 0;
+  writeFileSync(owner, JSON.stringify(record));
+  await expectLiveOwnerPreserved(lock);
+});
+
+it("recovers a dead owner when PID 1 namespace metadata is denied", async () => {
+  setup("linux");
+  state.procNamespaceDenied = true;
+  await restoreLiveLock();
+  vi.spyOn(process, "kill").mockImplementation(() => { throw Object.assign(new Error("gone"), { code: "ESRCH" }); });
+  await updateConfig(config => upsertProvider(config, "alpha", {}));
+  expect(loadConfig().providers).toHaveProperty("alpha");
+});
+
+it("preserves an aged live owner when owner namespace metadata is denied", async () => {
+  setup("linux");
+  state.procNamespaceDenied = true;
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  record.createdAt = 0;
+  writeFileSync(owner, JSON.stringify(record));
+  await expectLiveOwnerPreserved(lock);
+});
+
+it.each([false, true])("retains start ticks without time namespace support (legacy: %s)", async legacy => {
+  setup("linux");
+  state.timeNamespace = null;
+  const lock = await restoreLiveLock();
+  const owner = join(lock, "owner-synthetic.json");
+  const record = JSON.parse(readFileSync(owner, "utf8"));
+  if (legacy) delete record.timeNamespace;
+  record.createdAt = 0;
+  writeFileSync(owner, JSON.stringify(record));
+  if (legacy) {
+    let now = Date.now();
+    vi.spyOn(Date, "now").mockImplementation(() => now += 1000);
+    state.ticks = "200";
+    await updateConfig(config => upsertProvider(config, "alpha", {}));
+    expect(loadConfig().providers).toHaveProperty("alpha");
+  } else await expectLiveOwnerPreserved(lock);
+});
+
+it.each([true, false])("uses the lease when only one side knows its time namespace (reader unknown: %s)", async readerUnknown => {
+  setup("linux");
+  state.timeNamespace = readerUnknown ? "time:[111]" : null;
+  const lock = await restoreLiveLock();
+  state.timeNamespace = readerUnknown ? null : "time:[111]";
+  state.ticks = "200";
+  await expectLiveOwnerPreserved(lock);
+  const owner = join(lock, "owner-synthetic.json");
+  // Recreate the same unverifiable owner with an expired lease.
+  const retired = `${lock}.retired`;
+  const record = JSON.parse(readFileSync(join(retired, "owner-synthetic.json"), "utf8"));
+  record.createdAt = 0;
+  mkdirSync(lock);
+  writeFileSync(owner, JSON.stringify(record));
+  await updateConfig(config => upsertProvider(config, "beta", {}));
+  expect(loadConfig().providers).toHaveProperty("beta");
 });
