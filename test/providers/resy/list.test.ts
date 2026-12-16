@@ -1,4 +1,4 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import nock from "nock";
 import {
   extractVenueNameFromShare,
@@ -9,6 +9,7 @@ import { resyProvider } from "../../../src/providers/resy/provider.js";
 
 afterEach(() => {
   nock.cleanAll();
+  vi.restoreAllMocks();
 });
 
 describe("providers/resy/list — pure parser", () => {
@@ -130,4 +131,24 @@ describe("providers/resy/list — provider.listReservations", () => {
     expect(rs[0]!.venueName).toBe("Le Bernardin");
     expect(rs[0]!.time).toBe("19:00");
   });
+});
+
+it.each([[401, false], [403, false], [408, true], [429, true], [503, true]])("marks HTTP %s retryable=%s through the list wrapper", async (status, retryable) => {
+  nock("https://api.resy.com").get("/3/user/reservations").reply(status as number, "synthetic response");
+  await expect(resyProvider.listReservations({ apiKey: "synthetic-key", authToken: "synthetic-token" }))
+    .rejects.toMatchObject({ retryable });
+});
+
+it.each([429, 503])("preserves Retry-After seconds for HTTP %s through the list wrapper", async status => {
+  nock("https://api.resy.com").get("/3/user/reservations").reply(status, "cooldown", { "Retry-After": "2" });
+  await expect(resyProvider.listReservations({ apiKey: "synthetic-key", authToken: "synthetic-token" }))
+    .rejects.toMatchObject({ retryable: true, retryAfterMs: 2_000 });
+});
+
+it("preserves a Retry-After HTTP date", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(Date.UTC(2035, 0, 1));
+  const future = new Date(Date.now() + 60_000).toUTCString();
+  nock("https://api.resy.com").get("/3/user/reservations").reply(503, "cooldown", { "Retry-After": future });
+  const error = await resyProvider.listReservations({ apiKey: "synthetic-key", authToken: "synthetic-token" }).catch(error => error);
+  expect(error.retryAfterMs).toBe(60_000);
 });

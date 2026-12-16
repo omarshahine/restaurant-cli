@@ -15,7 +15,7 @@ if (process.argv.includes("--write")) {
   writeFileSync(manifestPath, JSON.stringify(Object.fromEntries([...new Set([...inputs, ...outputs, ...files("dist").filter(file => file !== manifestPath)])].map(file => [file, digest(file)]))));
 } else {
   const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-  for (const file of new Set([...inputs, ...outputs, ...Object.keys(manifest)])) {
+  for (const file of new Set([...inputs, ...outputs, ...files("dist").filter(file => file !== manifestPath), ...Object.keys(manifest)])) {
     if (manifest[file] !== digest(file)) throw new Error(`Build output is stale or incomplete: ${file}. Install development dependencies and rebuild.`);
   }
 }
