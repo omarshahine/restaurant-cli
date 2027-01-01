@@ -109,7 +109,7 @@
     "prepare": "node scripts/prepare.mjs"
   },
   "dependencies": {
-    "@inquirer/password": "^6.0.0",
+    "@inquirer/password": "^7.0.3",
     "@sinclair/typebox": "^0.34.48",
     "citty": "^0.2.2",
     "pino": "^10.3.1",
